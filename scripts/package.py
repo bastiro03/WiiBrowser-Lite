@@ -47,9 +47,8 @@ def build(binary, output):
         "boot.dol": data, "meta.xml": metadata.encode(), "icon.png": icon,
         "wiibrowser.cfg": (ROOT / "HBC/wiibrowser.cfg").read_bytes(),
         "cacert.pem": certificates, "README.md": (ROOT / "README.md").read_bytes(),
-        "RELEASE.md": (ROOT / "RELEASE.md").read_bytes(),
+        "TODO.md": (ROOT / "TODO.md").read_bytes(),
         "licenses/GPL-3.0.txt": (ROOT / "LICENSE").read_bytes(),
-        "licenses/THIRD_PARTY.md": (ROOT / "THIRD_PARTY.md").read_bytes(),
         "licenses/DejaVu.txt": (ROOT / "assets/fonts/LICENSE-DejaVu.txt").read_bytes(),
     }
     destination = pathlib.Path(output)
@@ -62,7 +61,7 @@ def build(binary, output):
             info.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(info, content)
     temporary.replace(destination)
-    print(f"Development bundle: {destination} (NOT release-cleared; see RELEASE.md)")
+    print(f"Development bundle: {destination} (NOT release-cleared; see TODO.md)")
 
 
 if __name__ == "__main__":

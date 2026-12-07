@@ -151,7 +151,7 @@ ParseDirectory()
     if (!browserList) return -1;
 
 	// open the directory
-	sprintf(fulldir, "%s%s", rootdir, browser.dir); // add currentDevice to path
+	snprintf(fulldir, sizeof(fulldir), "%s%s", rootdir, browser.dir); // add currentDevice to path
 	dir = opendir(fulldir);
 
 	// if we can't open the dir, try opening the root dir

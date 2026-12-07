@@ -492,7 +492,7 @@ bool GuiText::IsOver(int x, int y)
 
 void GuiText::Select(GuiTrigger * t)
 {
-    if (textModel != ANCHOR)
+    if (textModel != ANCHOR || !t || !t->wpad)
         return;
 
     if(t->wpad->ir.valid && t->chan >= 0)

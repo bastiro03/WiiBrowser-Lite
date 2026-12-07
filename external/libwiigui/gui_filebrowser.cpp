@@ -237,7 +237,7 @@ void GuiFileBrowser::Update(GuiTrigger * t)
 	// move the file listing to respond to wiimote cursor movement
 	if(scrollbarBoxBtn->GetState() == STATE_HELD &&
 		scrollbarBoxBtn->GetStateChan() == t->chan &&
-		t->wpad->ir.valid &&
+		t->wpad && t->wpad->ir.valid &&
 		browser.numEntries > FILE_PAGESIZE
 		)
 	{
@@ -265,14 +265,16 @@ void GuiFileBrowser::Update(GuiTrigger * t)
 
 	if(arrowDownBtn->GetState() == STATE_HELD && arrowDownBtn->GetStateChan() == t->chan)
 	{
-		t->wpad->btns_d |= WPAD_BUTTON_DOWN;
-		if(!this->IsFocused())
+		if(t->wpad)
+			t->wpad->btns_d |= WPAD_BUTTON_DOWN;
+		if(!this->IsFocused() && this->GetParent())
 			((GuiWindow *)this->GetParent())->ChangeFocus(this);
 	}
 	else if(arrowUpBtn->GetState() == STATE_HELD && arrowUpBtn->GetStateChan() == t->chan)
 	{
-		t->wpad->btns_d |= WPAD_BUTTON_UP;
-		if(!this->IsFocused())
+		if(t->wpad)
+			t->wpad->btns_d |= WPAD_BUTTON_UP;
+		if(!this->IsFocused() && this->GetParent())
 			((GuiWindow *)this->GetParent())->ChangeFocus(this);
 	}
 
@@ -375,7 +377,7 @@ void GuiFileBrowser::Update(GuiTrigger * t)
 
 		int currChan = t->chan;
 
-		if(t->wpad->ir.valid && !fileList[i]->IsInside(t->wpad->ir.x, t->wpad->ir.y))
+		if(t->wpad && t->wpad->ir.valid && !fileList[i]->IsInside(t->wpad->ir.x, t->wpad->ir.y))
 			t->chan = -1;
 
 		fileList[i]->Update(t);

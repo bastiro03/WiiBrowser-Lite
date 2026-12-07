@@ -65,7 +65,7 @@ char * GuiKeyboard::GetDisplayText(char * t)
     int n = 0;
     int startPos = CalcMaxLine(t);
 
-    for(int i = startPos; i < len; ++i)
+    for(int i = startPos; i < len && n < MAX_KEYBOARD_DISPLAY - 1; ++i)
     {
         tmptxt[n] = t[i];
         ++n;
@@ -183,6 +183,9 @@ GuiKeyboard::GuiKeyboard(char * t, u32 max, int autofill)
 	kbText->SetLinesToDraw(1);
 	// this->Append(kbText);
 
+	keySoundOver = new GuiSound(button_over_pcm, button_over_pcm_size, SOUND_PCM);
+	keySoundClick = new GuiSound(button_click_pcm, button_click_pcm_size, SOUND_PCM);
+
     trigHeldA = new GuiTrigger;
 	trigHeldA->SetHeldTrigger(-1, WPAD_BUTTON_A | WPAD_CLASSIC_BUTTON_A, PAD_BUTTON_A);
     trigLeft = new GuiTrigger;
@@ -224,9 +227,6 @@ GuiKeyboard::GuiKeyboard(char * t, u32 max, int autofill)
 	keyMediumOver = new GuiImageData(keyboard_mediumkey_over_png);
 	keyLarge = new GuiImageData(keyboard_largekey_png);
 	keyLargeOver = new GuiImageData(keyboard_largekey_over_png);
-
-	keySoundOver = new GuiSound(button_over_pcm, button_over_pcm_size, SOUND_PCM);
-	keySoundClick = new GuiSound(button_click_pcm, button_click_pcm_size, SOUND_PCM);
 
 	trigA = new GuiTrigger;
 	trigA->SetSimpleTrigger(-1, WPAD_BUTTON_A | WPAD_CLASSIC_BUTTON_A, PAD_BUTTON_A);
@@ -353,6 +353,7 @@ GuiKeyboard::~GuiKeyboard()
         bInitUSBKeyboard = true;
     }
 	delete kbText;
+	delete autoCompleteText;
 	delete TextPointerBtn;
 	delete GoRight;
     delete GoLeft;
@@ -521,7 +522,7 @@ void GuiKeyboard::Update(GuiTrigger * t)
 	}
 
 	wchar_t charCode = 0;
-	u8 keyCode = 0;
+	u16 keyCode = 0;
 	bool update = false;
 
 	++DeleteDelay;
@@ -607,7 +608,8 @@ void GuiKeyboard::Update(GuiTrigger * t)
 	{
 		caps ^= 1;
 		keyCaps->SetState(STATE_SELECTED, t->chan);
-		USBKeyboard_SetLed(USBKEYBOARD_LEDCAPS, caps);
+		if (!bInitUSBKeyboard)
+			USBKeyboard_SetLed(USBKEYBOARD_LEDCAPS, caps);
 		update = true;
 	}
 

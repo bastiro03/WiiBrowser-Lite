@@ -86,7 +86,7 @@
 #elif defined(WIN32)
 #	define _SIGSLOT_HAS_WIN32_THREADS
 #	include <windows.h>
-#elif (defined(__GNUG__) && defined(__GCCORE_H__)) || defined(SIGSLOT_USE_LWP_THREADS)
+#elif (defined(__GNUG__) && (defined(__GCCORE_H__) || defined(GEKKO))) || defined(SIGSLOT_USE_LWP_THREADS)
 #	define _SIGSLOT_HAS_LWP_THREADS
 #	include <ogc/mutex.h>
 #elif defined(__GNUG__) || defined(SIGSLOT_USE_POSIX_THREADS)
@@ -280,45 +280,70 @@ namespace sigslot {
 #endif // _SIGSLOT_HAS_POSIX_THREADS
 
 #ifdef _SIGSLOT_HAS_LWP_THREADS
-	// The multi threading policies only get compiled in if they are enabled.
-	//!making mutex static because libogc only supports up to 64 mutex - Dimok
-	static mutex_t g_mutex = LWP_MUTEX_NULL;
-	static mutex_t m_mutex = LWP_MUTEX_NULL;
-	//!spinlock guarding lazy init of g_mutex/m_mutex (see below)
-	static volatile int sigslot_initLock = 0;
+	// Single process-wide recursive LWP mutex shared across all translation
+	// units. Never use file-scope static mutexes in a header (ODR violation
+	// leaving COMDAT lock() referencing LWP_MUTEX_NULL in another TU) and
+	// always initialize as recursive because connect()/disconnect_all()/emit()
+	// acquire both signal and slot locks on the same thread.
+	inline mutex_t& lwp_shared_mutex()
+	{
+		static mutex_t shared_mutex = LWP_MUTEX_NULL;
+		return shared_mutex;
+	}
+
+	inline bool InitLwpMutex()
+	{
+		mutex_t& mtx = lwp_shared_mutex();
+		if(mtx == LWP_MUTEX_NULL)
+		{
+			if(LWP_MutexInit(&mtx, true) != 0)
+			{
+				mtx = LWP_MUTEX_NULL;
+				return false;
+			}
+		}
+		return true;
+	}
+
+	inline void DeinitLwpMutex()
+	{
+		mutex_t& mtx = lwp_shared_mutex();
+		if(mtx != LWP_MUTEX_NULL)
+		{
+			LWP_MutexDestroy(mtx);
+			mtx = LWP_MUTEX_NULL;
+		}
+	}
 
 	class multi_threaded_global
 	{
 	public:
 		multi_threaded_global()
 		{
-		    // Guard check-then-init against concurrent first use from two
-		    // threads (GCC spinlock; safe on single-core Broadway, no
-		    // libogc internals required).
-		    while(__sync_lock_test_and_set(&sigslot_initLock, 1)) { }
-		    if(g_mutex == LWP_MUTEX_NULL)
-                LWP_MutexInit(&g_mutex, NULL);
-		    __sync_lock_release(&sigslot_initLock);
+			InitLwpMutex();
 		}
 
 		multi_threaded_global(const multi_threaded_global&)
 		{
-			;
+			InitLwpMutex();
 		}
 
 		virtual ~multi_threaded_global()
 		{
-			;
 		}
 
 		virtual void lock()
 		{
-			LWP_MutexLock(g_mutex);
+			mutex_t mtx = lwp_shared_mutex();
+			if(mtx != LWP_MUTEX_NULL)
+				LWP_MutexLock(mtx);
 		}
 
 		virtual void unlock()
 		{
-			LWP_MutexUnlock(g_mutex);
+			mutex_t mtx = lwp_shared_mutex();
+			if(mtx != LWP_MUTEX_NULL)
+				LWP_MutexUnlock(mtx);
 		}
 	};
 
@@ -327,18 +352,12 @@ namespace sigslot {
 	public:
 		multi_threaded_local()
 		{
-		    while(__sync_lock_test_and_set(&sigslot_initLock, 1)) { }
-		    if(m_mutex == LWP_MUTEX_NULL)
-                LWP_MutexInit(&m_mutex, NULL);
-		    __sync_lock_release(&sigslot_initLock);
+			InitLwpMutex();
 		}
 
 		multi_threaded_local(const multi_threaded_local&)
 		{
-		    while(__sync_lock_test_and_set(&sigslot_initLock, 1)) { }
-		    if(m_mutex == LWP_MUTEX_NULL)
-                LWP_MutexInit(&m_mutex, NULL);
-		    __sync_lock_release(&sigslot_initLock);
+			InitLwpMutex();
 		}
 
 		virtual ~multi_threaded_local()
@@ -347,12 +366,16 @@ namespace sigslot {
 
 		virtual void lock()
 		{
-			LWP_MutexLock(m_mutex);
+			mutex_t mtx = lwp_shared_mutex();
+			if(mtx != LWP_MUTEX_NULL)
+				LWP_MutexLock(mtx);
 		}
 
 		virtual void unlock()
 		{
-			LWP_MutexUnlock(m_mutex);
+			mutex_t mtx = lwp_shared_mutex();
+			if(mtx != LWP_MUTEX_NULL)
+				LWP_MutexUnlock(mtx);
 		}
 	};
 

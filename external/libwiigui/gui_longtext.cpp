@@ -201,10 +201,13 @@ void GuiLongText::CheckMaxLineWidth(int iPos)
 
 	int ch = iPos;
 	int lineWidth = 0;
+	FreeTypeGX *face = (currentSize >= 0 && currentSize <= MAX_FONT_SIZE && fontSystem[currentSize] && fontSystem[currentSize]->isValid())
+		? fontSystem[currentSize] : NULL;
 
 	while(text[ch] && text[ch] != '\n')
 	{
-		lineWidth +=  fontSystem[currentSize]->getCharWidth(text[ch]);
+		if (face)
+			lineWidth += face->getCharWidth(text[ch]);
 		ch++;
 	}
 
@@ -287,7 +290,7 @@ void GuiLongText::CalcLineOffsets()
 void GuiLongText::Draw()
 {
     GuiScopedLock lock;
-	if((u32)curLineStart >= TextLines.size())
+	if(!text || (u32)curLineStart >= TextLines.size())
 		return;
 
 	if(!this->IsVisible())

@@ -59,12 +59,13 @@ u8* TakeScreenshot(bool global)
     if(!video)
         return NULL;
 
-	GX_SetTexCopySrc(0, 0, vmode->fbWidth, vmode->efbHeight);
-	GX_SetTexCopyDst(vmode->fbWidth, vmode->efbHeight, GX_TF_RGBA8, GX_FALSE);
-	DCInvalidateRange(video, vmode->fbWidth * vmode->efbHeight * 4);
-	GX_CopyTex(video, GX_FALSE);
-	GX_PixModeSync();
+    GX_SetTexCopySrc(0, 0, vmode->fbWidth, vmode->efbHeight);
+    GX_SetTexCopyDst(vmode->fbWidth, vmode->efbHeight, GX_TF_RGBA8, GX_FALSE);
+    DCInvalidateRange(video, vmode->fbWidth * vmode->efbHeight * 4);
+    GX_CopyTex(video, GX_FALSE);
+    GX_PixModeSync();
     GX_DrawDone();
+    DCInvalidateRange(video, vmode->fbWidth * vmode->efbHeight * 4);
 
 	// if(global)
         // EnableVideoImg();
@@ -147,6 +148,7 @@ void ResetVideo_Menu()
 void StopGX()
 {
     if (gxReady) {
+        GX_SetDrawDoneCallback(NULL);
         GX_DrawDone();
         GX_AbortFrame();
         GX_Flush();
@@ -157,6 +159,11 @@ void StopGX()
 	VIDEO_Flush();
 	VIDEO_WaitVSync();
 	VIDEO_WaitVSync();
+
+	free(videoScreenshot);
+	videoScreenshot = NULL;
+	free(gp_fifo);
+	gp_fifo = NULL;
 }
 
 /****************************************************************************
@@ -170,8 +177,9 @@ void Menu_Render()
 	GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
 	GX_SetColorUpdate(GX_TRUE);
 	GX_CopyDisp(xfb[whichfb],GX_TRUE);
-	VIDEO_SetNextFramebuffer(xfb[whichfb]);
 	GX_DrawDone();
+	VIDEO_SetNextFramebuffer(xfb[whichfb]);
+	VIDEO_Flush();
 	VIDEO_WaitVSync();
 
 	++FrameTimer;
@@ -185,7 +193,7 @@ void Menu_Render()
 void Menu_DrawImg(f32 xpos, f32 ypos, u16 width, u16 height, u8 data[],
 	f32 degrees, f32 scaleX, f32 scaleY, u8 alpha, u8 format)
 {
-	if(data == NULL)
+	if(data == NULL || width == 0 || height == 0)
 		return;
 
 	// if width/height are not multiples of 4, assume that we correctly
@@ -377,18 +385,17 @@ InitVideo2 ()
 	    printf("InitVideo2: vmode is NULL\n");
 	    return false;
 	}
-	// Allocate framebuffers
+	// Allocate framebuffers from MEM1 arena (not malloc heap — never free() them).
 	xfb[0] = (u32 *) SYS_AllocateFramebuffer (vmode);
 	xfb[1] = (u32 *) SYS_AllocateFramebuffer (vmode);
 	if(!xfb[0] || !xfb[1])
 	{
 	    printf("InitVideo2: SYS_AllocateFramebuffer failed (%p, %p)\n", xfb[0], xfb[1]);
-        free(xfb[0]); free(xfb[1]);
         xfb[0] = xfb[1] = NULL;
 	    return false;
 	}
-	DCInvalidateRange(xfb[0], VIDEO_GetFrameBufferSize(vmode));
-	DCInvalidateRange(xfb[1], VIDEO_GetFrameBufferSize(vmode));
+	DCFlushRange(xfb[0], VIDEO_GetFrameBufferSize(vmode));
+	DCFlushRange(xfb[1], VIDEO_GetFrameBufferSize(vmode));
 	xfb[0] = (u32 *) MEM_K0_TO_K1 (xfb[0]);
 	xfb[1] = (u32 *) MEM_K0_TO_K1 (xfb[1]);
 
@@ -433,7 +440,9 @@ InitVideo2 ()
 	GX_SetCopyFilter(vmode->aa,vmode->sample_pattern,g_deflicker ? GX_TRUE : GX_FALSE,vmode->vfilter);
 	GX_SetFieldMode(vmode->field_rendering,((vmode->viHeight==2*vmode->xfbHeight)?GX_ENABLE:GX_DISABLE));
 
-	GX_SetDrawDoneCallback(Draw_VIDEO);
+	// Flush VI explicitly from thread context in Menu_Render() after GX_DrawDone(),
+	// rather than calling VIDEO_Flush() inside the PE FINISH interrupt handler.
+	GX_SetDrawDoneCallback(NULL);
 	GX_Flush();
 
 	videoScreenshot = (u8 *)memalign(32, vmode->fbWidth * vmode->efbHeight * 4);

@@ -184,6 +184,9 @@ static bool settingsLoaded = false;
 
 void ExitApp()
 {
+    static bool exiting = false;
+    if (exiting) return;
+    exiting = true;
     ExitAccepted = true;
     StopGUIThreads();
     if (settingsLoaded && MountManager_IsInserted(Settings.BootDevice)) {
@@ -196,13 +199,13 @@ void ExitApp()
     ShutdownAudio();
     Cleanup();
     ClearFontData();
+    DeinitGUIThreads();
     StopGX();
     StopNetwork();
     // Flush + unmount FAT before power-off/return-to-menu so an interrupted
     // write cannot corrupt SD/USB.
     fflush(NULL);
     MountManager_Deinit();
-    // Stop network last (sockets must close before IOS reload).
     WPAD_Shutdown();
     u8 resetType = HWButton;
     HWButton = 0;
@@ -211,18 +214,21 @@ void ExitApp()
     exit(0);
 }
 
-volatile u8 HWButton;
+volatile u8 HWButton = 0;
 void WiiResetPressed(u32 irq, void *ctx)
 {
+    (void)irq;
+    (void)ctx;
     HWButton = SYS_RETURNTOMENU;
 }
 void WiiPowerPressed()
 {
-    HWButton = SYS_POWEROFF_STANDBY;
+    HWButton = SYS_POWEROFF;
 }
 void WiimotePowerPressed(s32 chan)
 {
-    HWButton = SYS_POWEROFF_STANDBY;
+    (void)chan;
+    HWButton = SYS_POWEROFF;
 }
 
 void WaitExit()
@@ -239,10 +245,11 @@ int main(int argc, char *argv[])
 {
     SYS_SetResetCallback(WiiResetPressed);
     SYS_SetPowerCallback(WiiPowerPressed);
-    WPAD_SetPowerButtonCallback(WiimotePowerPressed);
 
     InitVideo(); // Initialize video
     SetupPads(); // Initialize input
+    // Register Wiimote power callback AFTER WPAD_Init() so WPAD_Init does not clear it.
+    WPAD_SetPowerButtonCallback(WiimotePowerPressed);
     InitAudio(); // Initialize audio
     MountManager_Init();
 

@@ -130,10 +130,13 @@ void TextPointer::PositionChanged(int chan, int x, int y)
 
 	int i = 0;
 	int w = -TextPtr->GetStartWidth();
+	FreeTypeGX *face = (fontsize >= 0 && fontsize <= MAX_FONT_SIZE && fontSystem[fontsize] && fontSystem[fontsize]->isValid())
+		? fontSystem[fontsize] : NULL;
 
 	while(line[i] != 0 && line[i] != '\n')
 	{
-		w += fontSystem[fontsize]->getCharWidth(line[i], i > 0 ? line[i-1] : 0);
+		if(face)
+			w += face->getCharWidth(line[i], i > 0 ? line[i-1] : 0);
 
 		if(w > TextPtr->GetMaxWidth())
 			break;
@@ -186,9 +189,12 @@ void TextPointer::SetLetterPosition(int LetterPos)
 		LetterPos = lineLength;
 
 	Position_X = -TextPtr->GetStartWidth();
+	FreeTypeGX *face = (fontsize >= 0 && fontsize <= MAX_FONT_SIZE && fontSystem[fontsize] && fontSystem[fontsize]->isValid())
+		? fontSystem[fontsize] : NULL;
 
 	for(int i = 0; i < LetterPos; ++i)
-		Position_X += fontSystem[fontsize]->getCharWidth(line[i], i > 0 ? line[i-1] : 0);
+		if(face)
+			Position_X += face->getCharWidth(line[i], i > 0 ? line[i-1] : 0);
 
 	LetterNumInLine = LetterPos;
 	Marking = false;

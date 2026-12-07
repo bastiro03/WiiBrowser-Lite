@@ -17,8 +17,16 @@ std::atomic<bool> mediaLost(false);
 bool MountManager_Init()
 {
     mediaLost = false;
-    sdMounted = __io_wiisd.startup() && __io_wiisd.isInserted() && fatMountSimple("sd", &__io_wiisd);
-    usbMounted = __io_usbstorage.startup() && __io_usbstorage.isInserted() && fatMountSimple("usb", &__io_usbstorage);
+    sdMounted = false;
+    usbMounted = false;
+    if (__io_wiisd.startup()) {
+        sdMounted = __io_wiisd.isInserted() && fatMountSimple("sd", &__io_wiisd);
+        if (!sdMounted) __io_wiisd.shutdown();
+    }
+    if (__io_usbstorage.startup()) {
+        usbMounted = __io_usbstorage.isInserted() && fatMountSimple("usb", &__io_usbstorage);
+        if (!usbMounted) __io_usbstorage.shutdown();
+    }
     return sdMounted || usbMounted;
 }
 
@@ -56,5 +64,7 @@ void MountManager_Deinit()
         if (sdMounted && __io_wiisd.isInserted()) fatUnmount("sd:/");
         if (usbMounted && __io_usbstorage.isInserted()) fatUnmount("usb:/");
     }
+    if (sdMounted) __io_wiisd.shutdown();
+    if (usbMounted) __io_usbstorage.shutdown();
     sdMounted = usbMounted = false;
 }

@@ -105,22 +105,29 @@ void UpdatePads()
 		// WPAD_Data() may return a stale pointer after sync loss / dead
 		// battery, so re-probe before dereferencing (DSI guard).
 		u32 wpadHeld=0, wpadDown=0;
+		static WPADData disconnected[4] = {};
 		if(WPAD_Probe(i, NULL) == WPAD_ERR_NONE)
 		{
-		    userInput[i].wpad = WPAD_Data(i);
-		    if(userInput[i].wpad) {
-		        wpadHeld = userInput[i].wpad->btns_h;
-		        wpadDown = userInput[i].wpad->btns_d;
+		    WPADData *data = WPAD_Data(i);
+		    if(data) {
+		        userInput[i].wpad = data;
+		        wpadHeld = data->btns_h;
+		        wpadDown = data->btns_d;
 		        // Classic extension buttons are in expansion: WPAD_Exp* classic->btns_h etc handled via WPAD Buttons already (libogc merges)
+		    }
+		    else
+		    {
+		        memset(&disconnected[i], 0, sizeof(disconnected[i]));
+		        disconnected[i].err = WPAD_ERR_NO_CONTROLLER;
+		        userInput[i].wpad = &disconnected[i];
 		    }
 		}
 		else
 		{
 		    // Pad disconnected: drop cached state, stop rumble safely.
-            static WPADData disconnected[4] = {};
-            memset(&disconnected[i], 0, sizeof(disconnected[i]));
-            disconnected[i].err = WPAD_ERR_NO_CONTROLLER;
-            userInput[i].wpad = &disconnected[i];
+		    memset(&disconnected[i], 0, sizeof(disconnected[i]));
+		    disconnected[i].err = WPAD_ERR_NO_CONTROLLER;
+		    userInput[i].wpad = &disconnected[i];
 		    rumbleCount[i] = 0;
 		    rumbleRequest[i] = 0;
 		}
@@ -142,13 +149,7 @@ void UpdatePads()
 		}
 		g_inputState[i].stickX = PAD_StickX(i);
 		g_inputState[i].stickY = PAD_StickY(i);
-		// If Wii U Pro via libwiidrc is present, it appears as classic; future: if WUPC detected, merge here
 	}
-
-	// M4: handle Wii U Pro Controller via optional libwiidrc (if linked)
-	// Probe slot 4-7 for WUPC — handled gracefully if lib not present (weak symbol)
-	extern void WUPC_Update(void) __attribute__((weak));
-	if(WUPC_Update) WUPC_Update();
 }
 
 /****************************************************************************
@@ -168,8 +169,9 @@ void SetupPads()
 	for(int i=0; i < 4; i++)
 	{
 		userInput[i].chan = i;
-		userInput[i].wpad = WPAD_Data(i);
+		userInput[i].wpad = &userInput[i].wpaddata;
 	}
+	UpdatePads();
 }
 
 /****************************************************************************

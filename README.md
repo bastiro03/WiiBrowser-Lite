@@ -1,83 +1,28 @@
-# WiiBrowser Lite — development build
+# WiiBrowser Lite
 
-An experimental WiiBrowser revival for **original Wii / Homebrew Channel**.
-**Not ready for public release:** secure Wii TLS integration, hardware testing
-and the mixed-source license review remain required. See [RELEASE.md](RELEASE.md).
+WiiBrowser Lite is a small, work-in-progress web browser for the original Nintendo Wii. It runs from the Homebrew Channel.
 
-## Current scope
+**Note:** This is a test build and is not ready for public release. Do not use it for logins, passwords, or private accounts. See [TODO.md](TODO.md) for everything that still needs to be done.
 
-- Legacy htmlcxx/custom libwiigui HTML/CSS rendering, links and URL-encoded forms.
-- HTTP; verified HTTPS requires a suitable TLS-enabled SDK. The supplied Docker
-  development build is HTTP-only. PNG/JPEG images within bounded dimensions.
-- Bookmarks, bounded history, on-screen/USB keyboard and SD/USB downloads.
-- No JavaScript, iframe injection, local Lua, file uploads, extraction, self-update,
-  forwarder, GIF/BMP decoding or video playback. Legacy implementations in git
-  are **not** evidence that these features are enabled or safe.
-- Modern complex sites, authentication flows and large pages are not supported
-  reliably. This is not a suitable browser for sensitive accounts.
-- Development limits: 2 MiB responses, 1-megapixel source images, bounded page/
-  form/URL structures and aggregate texture/glyph budgets. Compressed PNG metadata
-  is rejected. Unknown-size images reserve fixed layout space; asynchronous image
-  reflow remains incomplete. Rejected/over-budget content may show placeholders.
+## What works
 
-## Build and checks
+- Simple web pages, links, and basic forms
+- `http://` websites
+- PNG and JPEG pictures (within size limits)
+- Bookmarks and browsing history
+- On-screen keyboard and USB keyboard
+- Saving files and screenshots to an SD card or USB drive
 
-No packages are installed by the build. Host checks require Python 3, GNU Make
-and a native C++17 compiler; parser smoke tests also require flex/bison:
+## What does not work yet
 
-```sh
-make check                 # Resource/source invariants, not a compilation test
-make test                  # Also compile/run portable ASan/UBSan tests
-```
+- **Safe `https://` websites:** The Docker test build only supports `http://`. Opening an `https://` link shows an error instead of switching to an unsafe `http://` connection.
+- **Modern web features:** No JavaScript, no videos, no GIF or BMP pictures, no file uploads, no unzipping files, no auto-updates, and no Wii Menu forwarder channel.
+- **Big or heavy sites:** Large pages and big pictures may be cut off or show empty boxes. Some pictures leave fixed empty space while loading.
 
-Wii builds additionally require an existing devkitPro/devkitPPC SDK, GNU Make
-4.3+, flex, bison, target pkg-config metadata, libogc/libfat, libcurl,
-FreeType, libpng 1.6 simplified read/write, libjpeg-turbo, mxml 3.x, fribidi
-and Tremor/ogg. HTTPS additionally requires a reviewed TLS/entropy backend.
-Do not mix the removed prebuilt 2012 libraries with modern headers.
+## How to install for testing
 
-```sh
-export DEVKITPRO=/opt/devkitpro
-export PATH="$DEVKITPRO/devkitPPC/bin:$DEVKITPRO/tools/bin:$PATH"
-make -j2
-make package               # Development ZIP only; never publishes a release
-```
-
-`CURL_LIBS` may be supplied explicitly from the **target** `libcurl.pc` when host
-pkg-config cannot resolve its TLS/compression dependencies. The build does not
-guess a TLS ABI. Generated assets/parser files live under `build/`. CI runs host
-checks only; it does not claim a Wii build or execute a Wii binary.
-Unused compressed metadata is omitted from compiled PNG copies; source art and
-the image-data chunks are kept unchanged.
-
-### Docker development build
-
-With Docker Desktop running (and WSL integration enabled when using WSL):
-
-```sh
-docker build -f scripts/Dockerfile.wii -t wiibrowser-lite-build .
-docker run --rm -v "$PWD:/work" wiibrowser-lite-build
-```
-
-This explicitly installs build dependencies **inside the image only**. The SDK
-image digest and curl source hash are pinned in `scripts/`. Output is
-`boot.dol` and the debug-symbol ELF `boot.elf` in the repository root.
-Clean compilation was verified with devkitPPC r50 (GCC 16.1.0), libogc 3.1.0
-and curl 8.23.0. This does not establish runtime compatibility.
-
-**This is an HTTP-only development build.** No reviewed strong Wii entropy
-source is available, so this container builds curl without a TLS backend.
-HTTPS returns an unsupported-protocol error; it is not downgraded to HTTP.
-Clock/device-ID pseudo-entropy and certificate-verification bypasses are not
-used. A secure TLS/entropy integration and hardware tests are still required;
-do not use this development executable for sensitive data.
-The sample configuration's HTTPS homepage will not load in this variant; enter
-an explicit `http://` URL (for example `http://example.com/`) for testing.
-
-## Development installation
-
-Back up existing app data first. Extract the development ZIP at the root of a
-FAT SD/USB device:
+1. Back up your SD card or USB drive first.
+2. Unzip the test package to the top folder of your SD card or USB drive (FAT format). You should end up with this folder:
 
 ```text
 apps/wiibrowser/
@@ -86,58 +31,81 @@ apps/wiibrowser/
   icon.png
   wiibrowser.cfg
   cacert.pem
+  TODO.md
+  README.md
   licenses/
 ```
 
-Keep `cacert.pem` beside `boot.dol`; verification is never disabled when it is
-missing. Set the Wii clock correctly. HBC `argv[0]` selects the app directory;
-`wiibrowser-lite` is a fallback discovery path, not a second mandatory install.
-The optional first HBC argument may be an HTTP(S) URL, `homepage`, or
-`bookmark_0` through `bookmark_8`; arbitrary argument files are not executed or
-interpreted as settings commands.
+3. Keep `cacert.pem` in the same folder as `boot.dol`, and make sure your Wii clock is set to the right date and time.
+4. Open the **Homebrew Channel** on your Wii and launch **WiiBrowser Lite**.
+5. In the HTTP-only test build, type an `http://` address (for example, `http://example.com/`). The default `https://` homepage will not load in that build.
 
-### Controls
+**Warning:** Do not remove or swap your SD card or USB drive while the browser is running.
 
-Wii Remote: point/A to select, D-pad to scroll, B+IR to drag-scroll, Plus/Minus
-to open/close the page toolbar, HOME to exit. Button 1 saves a screenshot;
-button 2 restores the view. Console RESET returns to Wii Menu; POWER requests
-standby. Classic/GC input, including disconnects and no-IR operation, still
-requires the hardware matrix in RELEASE.md. USB keyboard is active only in its
-modal editor; input is bounded to its actual capacity.
+### How to uninstall
 
-## Storage, recovery and uninstall
+Copy any downloads or bookmarks you want to keep to a computer, then delete the `apps/wiibrowser/` folder. Nothing is installed to the Wii's internal memory.
 
-- Downloads first create an exclusive `name.part`; success checks HTTP/I/O and
-  then commits the destination. Failed/cancelled downloads retain `.part` data.
-  Automatic range resume is disabled; move/remove reviewed partials yourself.
-- Replacing a download requires confirmation and leaves `name.download.bak`.
-  A pre-existing backup is never overwritten; choose another destination.
-- Settings/bookmarks/history use `.new`/`.bak` generations. An interrupted or
-  invalid load is preserved; recovered state is read-only rather than silently
-  resetting files. Close the app, back up **all** generations on a computer,
-  inspect the files and restore the desired valid generation to the live name.
-  Remove stale `.new` only after preserving it and confirming a valid live copy.
-- Saved pages/screenshots retain an existing destination as `.bak`; collisions
-  fail instead of destroying an earlier backup. FAT is not transactional: no
-  arbitrary power-cut guarantee is claimed.
-- **Do not remove or exchange writable media while the app runs.** Detection and
-  shutdown paths need real-media verification; back up test media.
-- To uninstall, copy any desired downloads/bookmarks elsewhere, then remove the
-  app directory on a computer. No NAND/title/IOS installation is required.
+## Controls
 
-Report bugs at <https://github.com/bastiro03/WiiBrowser-Lite/issues>. Include the
-source revision, exact SDK/dependency versions, loader, controller, video mode,
-media type and reproduction steps. The old third-party HTTP reporting endpoint
-is disabled; no report or console identifier is sent to it.
+Using a **Wii Remote**:
 
-## Credits and licensing
+- **Point + A:** Select or click
+- **D-pad:** Scroll the page
+- **Hold B + move pointer:** Drag to scroll
+- **Plus (+) / Minus (-):** Show or hide the toolbar
+- **1:** Save a screenshot
+- **2:** Reset the page view
+- **HOME:** Exit the browser
 
-Original WiiBrowser: [gave92](https://github.com/gave92). File/UI foundations:
-Dimok's WiiXplorer and dborth/Tantric's libwiigui/WiiMC. Legacy parsing: htmlcxx
-contributors and Kasper Peeters' tree library. LiteHTML/MPlayer material remains
-in the repository but is not the active browser renderer/player.
+On the **Wii console**:
 
-Calibri has been replaced with unmodified DejaVu Sans 2.37 fonts and their
-notices. See [THIRD_PARTY.md](THIRD_PARTY.md). The repository's root GPLv3 file
-does not resolve GPLv2-only/GPLv3-or-later component conflicts; redistribution
-must wait for that review. This is not legal advice.
+- **RESET:** Return to the Wii Menu
+- **POWER:** Turn off the Wii
+
+Classic Controller and GameCube controller support still needs testing on real Wii hardware. A USB keyboard works only when a typing box is open.
+
+## Files, downloads, and backups
+
+- **Downloads:** Files download to a `.part` file first. If a download fails or is stopped, the `.part` file stays on your drive so you can look at it or delete it yourself.
+- **Replacing files:** Before replacing an existing file, the browser asks you and keeps the old copy as a `.bak` or `.download.bak` file. If that backup file already exists, pick a different file name.
+- **Settings, bookmarks, and history:** The browser saves updates using `.new` and `.bak` files. If a file is damaged or a save was cut off, the browser stops saving over it so you do not lose your data. Close the browser, back up all `.new`, `.bak`, and live files on a computer, and restore the good copy by hand.
+
+## Building and testing
+
+### Run tests on your computer
+
+Needs Python 3, GNU Make, a C/C++ compiler, `flex`, and `bison`:
+
+```sh
+make check   # Check project files, images, and settings
+make test    # Run checks plus safety and page-reading tests
+```
+
+### Build for Wii with Docker (HTTP-only test build)
+
+With Docker running:
+
+```sh
+docker build -f scripts/Dockerfile.wii -t wiibrowser-lite-build .
+docker run --rm -v "$PWD:/work" wiibrowser-lite-build
+```
+
+This creates `boot.dol` and `boot.elf` in the main folder. It is an HTTP-only test build because safe HTTPS support is still unfinished.
+
+### Build for Wii with devkitPro on your computer
+
+If you already have devkitPro and the needed Wii libraries installed:
+
+```sh
+export DEVKITPRO=/opt/devkitpro
+export PATH="$DEVKITPRO/devkitPPC/bin:$DEVKITPRO/tools/bin:$PATH"
+make -j2
+make package   # Makes a test ZIP in build/
+```
+
+## Bugs, credits, and license
+
+- **Report bugs:** Open an issue at <https://github.com/bastiro03/WiiBrowser-Lite/issues> with your Wii setup, controller, storage type, and steps to repeat the problem.
+- **Credits:** Based on the original WiiBrowser by [gave92](https://github.com/gave92), with parts from WiiXplorer (Dimok), libwiigui/WiiMC (dborth/Tantric), htmlcxx, and DejaVu Sans fonts (see `assets/fonts/LICENSE-DejaVu.txt`).
+- **License:** The main license file is [LICENSE](LICENSE) (GPLv3). Some older files still need a license check before any public release; see [TODO.md](TODO.md).

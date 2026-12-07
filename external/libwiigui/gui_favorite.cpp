@@ -86,6 +86,7 @@ GuiFavorite::GuiFavorite(int outl)
  * Copy constructor for the GuiFavorite class.
  */
 GuiFavorite::GuiFavorite(const GuiFavorite& ref)
+    : GuiWindow()
 {
     editing = 0;
     xpos = 0;
@@ -243,11 +244,12 @@ void GuiFavorite::Update(GuiTrigger * t)
 	if (editing && this->Block->GetState() == STATE_HELD
         && this->Remove->GetState() == STATE_DEFAULT)
 	{
-	    int xpos = t->wpad->ir.x - this->GetDataWidth()/2;
-	    int ypos = t->wpad->ir.y - this->GetDataHeight()/2;
-
-	    if(t->wpad->ir.valid)
-            this->SetPosition(xpos, ypos);
+	    if(t->wpad && t->wpad->ir.valid)
+	    {
+	        int xpos = t->wpad->ir.x - this->GetDataWidth()/2;
+	        int ypos = t->wpad->ir.y - this->GetDataHeight()/2;
+	        this->SetPosition(xpos, ypos);
+	    }
 	}
 
 	if(focus) // only send actions to this window if it's in focus

@@ -8,11 +8,13 @@ volatile bool networkinit = false;
 namespace {
 std::atomic<bool> stop(false);
 std::atomic<bool> requested(false);
+std::atomic<bool> netStarted(false);
 void *networkWorker(void *)
 {
     while (!stop) {
         if (requested.exchange(false)) {
             networkinit = false;
+            netStarted = true;
             const s32 result = net_init_async(NULL, NULL);
             if (result >= 0 || result == -EAGAIN || result == -EBUSY) {
                 for (int wait = 0; wait < 500 && !stop && !App_Exiting(); ++wait) {
@@ -20,7 +22,10 @@ void *networkWorker(void *)
                     if (status == 0 && net_gethostip() != 0) {
                         // Registers libogc's POSIX socket devoptab as well as
                         // querying the already-established IOS configuration.
-                        networkinit = if_config(NULL, NULL, NULL, true, 1) == 0;
+                        char local_ip[16] = {};
+                        char netmask[16] = {};
+                        char gateway[16] = {};
+                        networkinit = if_config(local_ip, netmask, gateway, true, 1) == 0;
                         break;
                     }
                     if (status < 0 && status != -EBUSY && status != -EAGAIN) break;
@@ -50,7 +55,7 @@ void StopNetwork()
     if (networkthread != LWP_THREAD_NULL) {
         LWP_JoinThread(networkthread, NULL);
         networkthread = LWP_THREAD_NULL;
-        net_deinit();
+        if (netStarted.exchange(false)) net_deinit();
     }
     networkinit = false;
 }

@@ -9,13 +9,13 @@
 #include "utils/texture.h"
 
 GuiImageData::GuiImageData(const u8 *source)
-    : data(NULL), width(0), height(0), format(GX_TF_RGBA8)
+    : data(NULL), format(GX_TF_RGBA8), height(0), width(0)
 {
     const size_t length = EmbeddedPngSize(source);
     if (length) LoadPNG(source, length);
 }
 GuiImageData::GuiImageData(const u8 *source, int length, u8 textureFormat)
-    : data(NULL), width(0), height(0), format(textureFormat)
+    : data(NULL), format(textureFormat), height(0), width(0)
 {
     SetImage(source, length);
 }

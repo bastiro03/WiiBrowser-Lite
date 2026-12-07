@@ -60,7 +60,7 @@ static void LogFontError(const char *fmt, ...)
     // Remember first error for error screen
     if(!g_fontLoadFailed || g_fontErrorMsg[0]==0)
     {
-        strncpy(g_fontErrorMsg, buf, sizeof(g_fontErrorMsg)-1);
+        snprintf(g_fontErrorMsg, sizeof(g_fontErrorMsg), "%s", buf);
     }
 }
 
@@ -198,7 +198,6 @@ FreeTypeGX::FreeTypeGX(FT_UInt pixelSize, const uint8_t* fontBuffer, FT_Long buf
         candidates[candCount++] = {FallbackItalicFont, FallbackItalicSize, "font_italic"};
     }
 
-    bool anyAttempt = false;
     for(int i=0;i<candCount;i++)
     {
         FT_Byte* data = candidates[i].data;
@@ -217,7 +216,6 @@ FreeTypeGX::FreeTypeGX(FT_UInt pixelSize, const uint8_t* fontBuffer, FT_Long buf
             continue;
         }
         err = FT_New_Memory_Face(ftLibrary, data, size, 0, &ftFace);
-        anyAttempt = true;
         if(!err && ftFace)
         {
             if(i>0)
@@ -434,8 +432,8 @@ ftgxCharData *FreeTypeGX::cacheGlyphData(wchar_t charCode)
             fontData[charCode] = (ftgxCharData)
             {
                 (int16_t)ftSlot->bitmap_left,
-                (int16_t)(ftSlot->advance.x >> 6),
-                (int16_t)gIndex,
+                (uint16_t)(ftSlot->advance.x >> 6),
+                (uint16_t)gIndex,
                 textureWidth,
                 textureHeight,
                 (int16_t)ftSlot->bitmap_top,
@@ -488,7 +486,7 @@ uint16_t FreeTypeGX::cacheGlyphDataComplete()
 void FreeTypeGX::loadGlyphData(FT_Bitmap *bmp, ftgxCharData *charData)
 {
     int length = charData->textureWidth * charData->textureHeight * 4;
-    if (length <= 0 || static_cast<size_t>(length) > 2 * 1024 * 1024 - glyphTextureBytes) return;
+    if (length <= 0 || !bmp || !bmp->buffer || static_cast<size_t>(length) > 2 * 1024 * 1024 - glyphTextureBytes) return;
 
     uint8_t * glyphData = (uint8_t *) memalign(32, length);
     if(!glyphData)
@@ -496,19 +494,22 @@ void FreeTypeGX::loadGlyphData(FT_Bitmap *bmp, ftgxCharData *charData)
 
     memset(glyphData, 0x00, length);
 
-    uint8_t *src = (uint8_t *)bmp->buffer;
+    const int pitch = bmp->pitch >= 0 ? bmp->pitch : -bmp->pitch;
     uint32_t offset;
 
-    for (int imagePosY = 0; imagePosY < bmp->rows; ++imagePosY)
+    for (unsigned int imagePosY = 0; imagePosY < bmp->rows; ++imagePosY)
     {
-        for (int imagePosX = 0; imagePosX < bmp->width; ++imagePosX)
+        const uint8_t *row = bmp->pitch >= 0
+            ? (const uint8_t *)bmp->buffer + imagePosY * (unsigned int)pitch
+            : (const uint8_t *)bmp->buffer + (bmp->rows - 1 - imagePosY) * (unsigned int)pitch;
+        for (unsigned int imagePosX = 0; imagePosX < bmp->width; ++imagePosX)
         {
+            const uint8_t pixel = row[imagePosX];
             offset = ((((imagePosY >> 2) * (charData->textureWidth >> 2) + (imagePosX >> 2)) << 5) + ((imagePosY & 3) << 2) + (imagePosX & 3)) << 1;
-            glyphData[offset] = *src;
-            glyphData[offset+1] = *src;
-            glyphData[offset+32] = *src;
-            glyphData[offset+33] = *src;
-            ++src;
+            glyphData[offset] = pixel;
+            glyphData[offset+1] = pixel;
+            glyphData[offset+32] = pixel;
+            glyphData[offset+33] = pixel;
         }
     }
     DCFlushRange(glyphData, length);
@@ -633,8 +634,11 @@ uint16_t FreeTypeGX::drawText(int16_t x, int16_t y, const wchar_t *text, GXColor
         {
             if (ftKerningEnabled && i)
             {
-                FT_Get_Kerning(ftFace, fontData[text[i - 1]].glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
-                x_pos += pairDelta.x >> 6;
+                std::map<wchar_t, ftgxCharData>::const_iterator prevItr = fontData.find(text[i - 1]);
+                if (prevItr != fontData.end()) {
+                    FT_Get_Kerning(ftFace, prevItr->second.glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
+                    x_pos += pairDelta.x >> 6;
+                }
             }
 
             if (glyphData->glyphDataTexture) {
@@ -733,8 +737,11 @@ uint16_t FreeTypeGX::drawLongText(int16_t x, int16_t y, const wchar_t *text, GXC
 		{
 			if (ftKerningEnabled && i > 0)
 			{
-			    FT_Get_Kerning(ftFace, fontData[text[i - 1]].glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
-				x_pos += pairDelta.x >> 6;
+			    std::map<wchar_t, ftgxCharData>::const_iterator prevItr = fontData.find(text[i - 1]);
+			    if (prevItr != fontData.end()) {
+			        FT_Get_Kerning(ftFace, prevItr->second.glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
+			        x_pos += pairDelta.x >> 6;
+			    }
 			}
 
             if(glyphData->glyphDataTexture && ((startWidth == 0) || (x_pos + glyphData->glyphAdvanceX > startWidth))) {
@@ -802,8 +809,11 @@ uint16_t FreeTypeGX::getWidth(const wchar_t *text)
         {
             if (ftKerningEnabled && (i > 0))
             {
-                FT_Get_Kerning(ftFace, this->fontData[text[i - 1]].glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
-                strWidth += pairDelta.x >> 6;
+                std::map<wchar_t, ftgxCharData>::const_iterator prevItr = this->fontData.find(text[i - 1]);
+                if (prevItr != this->fontData.end()) {
+                    FT_Get_Kerning(ftFace, prevItr->second.glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
+                    strWidth += pairDelta.x >> 6;
+                }
             }
 
             strWidth += glyphData->glyphAdvanceX;
@@ -838,9 +848,12 @@ uint16_t FreeTypeGX::getCharWidth(const wchar_t wChar, const wchar_t prevChar)
     {
         if (ftKerningEnabled && prevChar != 0x0000)
         {
-            FT_Vector pairDelta;
-            FT_Get_Kerning(ftFace, fontData[prevChar].glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
-            strWidth += pairDelta.x >> 6;
+            std::map<wchar_t, ftgxCharData>::const_iterator prevItr = fontData.find(prevChar);
+            if (prevItr != fontData.end()) {
+                FT_Vector pairDelta;
+                FT_Get_Kerning(ftFace, prevItr->second.glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
+                strWidth += pairDelta.x >> 6;
+            }
         }
         strWidth += glyphData->glyphAdvanceX;
     }

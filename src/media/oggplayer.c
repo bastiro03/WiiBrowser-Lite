@@ -282,7 +282,7 @@ static private_data_ogg private_ogg;
 
 // OGG thread control
 
-#define STACKSIZE		8192
+#define STACKSIZE		32768
 
 static u8 oggplayer_stack[STACKSIZE] ATTRIBUTE_ALIGN(32);
 static lwpq_t oggplayer_queue = LWP_TQUEUE_NULL;
@@ -324,13 +324,14 @@ static void ogg_add_callback(int voice)
 	}
 }
 
-static void * ogg_player_thread(private_data_ogg * priv)
+static void * ogg_player_thread(void * arg)
 {
+	private_data_ogg *priv = (private_data_ogg *)arg;
 	int first_time = 1;
 	long ret;
 
-	//init
-	LWP_InitQueue(&oggplayer_queue);
+	if (oggplayer_queue == LWP_TQUEUE_NULL)
+		LWP_InitQueue(&oggplayer_queue);
 
 	priv[0].vi = ov_info(&priv[0].vf, -1);
 
@@ -491,9 +492,21 @@ int PlayOgg(const void *buffer, s32 len, int time_pos, int mode)
 		return -1;
 	}
 
-	if (LWP_CreateThread(&h_oggplayer, (void *) ogg_player_thread,
-			&private_ogg, oggplayer_stack, STACKSIZE, 80) == -1)
+	if (LWP_InitQueue(&oggplayer_queue) != 0)
 	{
+		oggplayer_queue = LWP_TQUEUE_NULL;
+		ogg_thread_running = 0;
+		ov_clear(&private_ogg.vf);
+		private_ogg.fd = -1;
+		return -1;
+	}
+
+	if (LWP_CreateThread(&h_oggplayer, ogg_player_thread,
+			&private_ogg, oggplayer_stack, STACKSIZE, 50) != 0)
+	{
+		h_oggplayer = LWP_THREAD_NULL;
+		LWP_CloseQueue(oggplayer_queue);
+		oggplayer_queue = LWP_TQUEUE_NULL;
 		ogg_thread_running = 0;
 		ov_clear(&private_ogg.vf);
 		private_ogg.fd = -1;

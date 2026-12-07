@@ -21,6 +21,7 @@ char tags [END][LEN] = {"html","head","body","base","meta","title","form","p","a
                        };
 
 static std::atomic<int> threadState(THREAD_RUN);
+static u8 imageWorkerStack[65536] ATTRIBUTE_ALIGN(32);
 
 static ListaDiImg img;
 static ListaDiBottoni btn;
@@ -252,7 +253,7 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
                 LWP_JoinThread(thread, NULL);
                 thread = LWP_THREAD_NULL;
             }
-            if(LWP_CreateThread(&thread, DownloadImage, (void*)baseCopy, NULL, 0, 70) != 0)
+            if(LWP_CreateThread(&thread, DownloadImage, (void*)baseCopy, imageWorkerStack, sizeof(imageWorkerStack), 50) != 0)
                 free(baseCopy);
         }
 
@@ -343,7 +344,7 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
                         {
                             if(Doc.XPos+minwidth > (screenwidth-80))
                             {
-                                Doc.Height+=Index->screenSize;
+                                if (Index) Doc.Height+=Index->screenSize;
                                 Doc.XPos=0;
                             }
 
@@ -353,7 +354,7 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
                         }
                         else
                         {
-                            if(prevItemIs(lista, l1.begin(), "img"))
+                            if(Index && prevItemIs(lista, l1.begin(), "img"))
                                 Doc.Height+=Index->screenSize;
 
                             img->img->SetPosition(offset+40, Doc.YPos+Doc.Height);
@@ -361,7 +362,7 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
                             Doc.XPos=minwidth;
                         }
 
-                        if(checkTag(lista->value[2].mode, "a"))
+                        if(lista->value.size() > 2 && checkTag(lista->value[2].mode, "a"))
                         {
                             AddButton(lista, IMAGE, img->img, NULL);
 
@@ -502,7 +503,6 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
             if (choice == 2)
             {
                 char path[260];
-                FILE *file;
 
                 if (!hidden)
                     hideBar(renderWindow, parentWindow);
@@ -520,7 +520,7 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
 
             for (bottone=btn; !NoButton(bottone); bottone=bottone->prox)
             {
-                if(bottone->btn->GetState() == STATE_CLICKED)
+                if(bottone->btn && bottone->btn->GetState() == STATE_CLICKED)
                 {
                     bottone->btn->ResetState();
                     choice = 1;
@@ -563,7 +563,6 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
             if (choice == 2)
             {
                 char path[260];
-                FILE *file;
 
                 if (!hidden)
                     hideBar(renderWindow, parentWindow);
@@ -608,7 +607,6 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
     if (!knownType(HTML->type))
     {
         char path[260];
-        FILE *file;
         choice = WindowPrompt("Download", "Do you want to save the page?", "Yes", "No");
 
         if (choice)

@@ -326,7 +326,7 @@ void GuiButton::Update(GuiTrigger * t)
 
 	#ifdef HW_RVL
 	// cursor
-	if(t->wpad->ir.valid && t->chan >= 0)
+	if(t->wpad && t->wpad->ir.valid && t->chan >= 0)
 	{
 		if((imageOver[1] && state == STATE_SELECTED) ?
             imageOver[1]->IsInside(t->wpad->ir.x, t->wpad->ir.y) : this->IsInside(t->wpad->ir.x, t->wpad->ir.y))
@@ -378,30 +378,32 @@ void GuiButton::Update(GuiTrigger * t)
 	// button triggers
 	if(this->IsClickable())
 	{
-		s32 wm_btns, wm_btns_trig, cc_btns, cc_btns_trig;
+		u32 wm_btns, wm_btns_trig, cc_btns, cc_btns_trig;
 		for(int i=0; i<3; i++)
 		{
-			if(trigger[i] && (trigger[i]->chan == -1 || trigger[i]->chan == t->chan))
+			if(trigger[i] && trigger[i]->wpad && (trigger[i]->chan == -1 || trigger[i]->chan == t->chan))
 			{
+				const u32 wpadBtnsD = t->wpad ? t->wpad->btns_d : 0;
+				const int wpadExpType = t->wpad ? t->wpad->exp.type : 0;
 				// higher 16 bits only (wiimote)
-				wm_btns = t->wpad->btns_d << 16;
+				wm_btns = wpadBtnsD << 16;
 				wm_btns_trig = trigger[i]->wpad->btns_d << 16;
 
 				// lower 16 bits only (classic controller)
-				cc_btns = t->wpad->btns_d >> 16;
+				cc_btns = wpadBtnsD >> 16;
 				cc_btns_trig = trigger[i]->wpad->btns_d >> 16;
 
 				if(
-					(t->wpad->btns_d > 0 &&
+					(wpadBtnsD > 0 &&
 					(wm_btns == wm_btns_trig ||
-					(cc_btns == cc_btns_trig && t->wpad->exp.type == EXP_CLASSIC))) ||
+					(cc_btns == cc_btns_trig && wpadExpType == EXP_CLASSIC))) ||
 					(t->pad.btns_d == trigger[i]->pad.btns_d && t->pad.btns_d > 0))
 				{
 					if(t->chan == stateChan || stateChan == -1)
 					{
 						if(state == STATE_SELECTED)
 						{
-						    if(!t->wpad->ir.valid || (imageOver[1] ? imageOver[1]->IsInside(t->wpad->ir.x, t->wpad->ir.y)
+						    if(!t->wpad || !t->wpad->ir.valid || (imageOver[1] ? imageOver[1]->IsInside(t->wpad->ir.x, t->wpad->ir.y)
                                     : this->IsInside(t->wpad->ir.x, t->wpad->ir.y)))
 							{
 								this->SetState(STATE_CLICKED, t->chan);
@@ -415,7 +417,7 @@ void GuiButton::Update(GuiTrigger * t)
 							this->SetState(STATE_CLICKED, t->chan);
 						}
 						else if(trigger[i]->type == TRIGGER_BUTTON_ONLY_IN_FOCUS &&
-								parentElement->IsFocused())
+								parentElement && parentElement->IsFocused())
 						{
 							this->SetState(STATE_CLICKED, t->chan);
 						}
@@ -428,26 +430,29 @@ void GuiButton::Update(GuiTrigger * t)
 	if(this->IsHoldable())
 	{
 		bool held = false;
-		s32 wm_btns, wm_btns_h, wm_btns_trig, cc_btns, cc_btns_h, cc_btns_trig;
+		u32 wm_btns, wm_btns_h, wm_btns_trig, cc_btns, cc_btns_h, cc_btns_trig;
 
 		for(int i=0; i<3; i++)
 		{
-			if(trigger[i] && (trigger[i]->chan == -1 || trigger[i]->chan == t->chan))
+			if(trigger[i] && trigger[i]->wpad && (trigger[i]->chan == -1 || trigger[i]->chan == t->chan))
 			{
+				const u32 wpadBtnsD = t->wpad ? t->wpad->btns_d : 0;
+				const u32 wpadBtnsH = t->wpad ? t->wpad->btns_h : 0;
+				const int wpadExpType = t->wpad ? t->wpad->exp.type : 0;
 				// higher 16 bits only (wiimote)
-				wm_btns = t->wpad->btns_d << 16;
-				wm_btns_h = t->wpad->btns_h << 16;
+				wm_btns = wpadBtnsD << 16;
+				wm_btns_h = wpadBtnsH << 16;
 				wm_btns_trig = trigger[i]->wpad->btns_h << 16;
 
 				// lower 16 bits only (classic controller)
-				cc_btns = t->wpad->btns_d >> 16;
-				cc_btns_h = t->wpad->btns_h >> 16;
+				cc_btns = wpadBtnsD >> 16;
+				cc_btns_h = wpadBtnsH >> 16;
 				cc_btns_trig = trigger[i]->wpad->btns_h >> 16;
 
 				if(
-					(t->wpad->btns_d > 0 &&
+					(wpadBtnsD > 0 &&
 					(wm_btns == wm_btns_trig ||
-					(cc_btns == cc_btns_trig && t->wpad->exp.type == EXP_CLASSIC))) ||
+					(cc_btns == cc_btns_trig && wpadExpType == EXP_CLASSIC))) ||
 					(t->pad.btns_d == trigger[i]->pad.btns_h && t->pad.btns_d > 0))
 				{
 					if(trigger[i]->type == TRIGGER_HELD && state == STATE_SELECTED &&
@@ -456,9 +461,9 @@ void GuiButton::Update(GuiTrigger * t)
 				}
 
 				if(
-					(t->wpad->btns_h > 0 &&
+					(wpadBtnsH > 0 &&
 					(wm_btns_h == wm_btns_trig ||
-					(cc_btns_h == cc_btns_trig && t->wpad->exp.type == EXP_CLASSIC))) ||
+					(cc_btns_h == cc_btns_trig && wpadExpType == EXP_CLASSIC))) ||
 					(t->pad.btns_h == trigger[i]->pad.btns_h && t->pad.btns_h > 0))
 				{
 					if(trigger[i]->type == TRIGGER_HELD)

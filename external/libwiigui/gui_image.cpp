@@ -77,7 +77,9 @@ GuiImage::GuiImage(int w, int h, GXColor c)
 		format = GX_TF_RGBA8;
 		return;
 	}
-	size_t pixels = (size_t)w * (size_t)h;
+	int paddedW = (w + 3) & ~3;
+	int paddedH = (h + 3) & ~3;
+	size_t pixels = (size_t)paddedW * (size_t)paddedH;
 	if(pixels > (SIZE_MAX >> 2))
 	{
 		image = NULL;
@@ -91,8 +93,8 @@ GuiImage::GuiImage(int w, int h, GXColor c)
 		return;
 	}
 	image = (u8 *)memalign (32, pixels << 2);
-	width = w;
-	height = h;
+	width = paddedW;
+	height = paddedH;
 	imageangle = 0;
 	tile = -1;
 	tileVertical = -1;
@@ -103,6 +105,8 @@ GuiImage::GuiImage(int w, int h, GXColor c)
 	if(!image)
 		return;
 
+	memset(image, 0, pixels << 2);
+
 	int x, y;
 
 	for(y=0; y < h; ++y)
@@ -112,9 +116,9 @@ GuiImage::GuiImage(int w, int h, GXColor c)
 			this->SetPixel(x, y, c);
 		}
 	}
-	int len = w * h << 2;
-	if(len%32) len += (32-len%32);
-	DCFlushRange(image, len);
+	size_t len = pixels << 2;
+	len = (len + 31) & ~(size_t)31;
+	DCFlushRange(image, (u32)len);
 }
 
 /**
@@ -179,7 +183,7 @@ void GuiImage::SetTileVertical(int t)
 
 GXColor GuiImage::GetPixel(int x, int y)
 {
-	if(!image || this->GetWidth() <= 0 || x < 0 || y < 0)
+	if(!image || this->GetWidth() <= 0 || this->GetHeight() <= 0 || x < 0 || y < 0 || x >= this->GetWidth() || y >= this->GetHeight())
 		return (GXColor){0, 0, 0, 0};
 
 	u32 offset = (((y >> 2)<<4)*this->GetWidth()) + ((x >> 2)<<6) + (((y%4 << 2) + x%4 ) << 1);
@@ -193,7 +197,7 @@ GXColor GuiImage::GetPixel(int x, int y)
 
 void GuiImage::SetPixel(int x, int y, GXColor color)
 {
-	if(!image || this->GetWidth() <= 0 || x < 0 || y < 0)
+	if(!image || this->GetWidth() <= 0 || this->GetHeight() <= 0 || x < 0 || y < 0 || x >= this->GetWidth() || y >= this->GetHeight())
 		return;
 
 	u32 offset = (((y >> 2)<<4)*this->GetWidth()) + ((x >> 2)<<6) + (((y%4 << 2) + x%4 ) << 1);

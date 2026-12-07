@@ -147,11 +147,12 @@ bool AddMem2Area (u32 size, const int index)
 
 	if((u32)mem2_areas[index].heap_ptr < (u32)SYS_GetArena2Lo())
 	{
-		printf("AddMem2Area: not enough MEM2 for area %d size %u (free %u)\n",
-		       index, size, (u32)(SYS_GetArena2Hi() - SYS_GetArena2Lo()));
+		u32 freeMem = (u32)(SYS_GetArena2Hi() - SYS_GetArena2Lo());
 		mem2_areas[index].old_arena2hi = NULL;
 		mem2_areas[index].heap_ptr = NULL;
 		_CPU_ISR_Restore(level);
+		printf("AddMem2Area: not enough MEM2 for area %d size %u (free %u)\n",
+		       index, size, freeMem);
 		return false; // not enough mem2
 	}
 
@@ -422,8 +423,8 @@ static void PrintAreaInfo(int index)
 {
 	heap_iblock info;
 
-	if(mem2_areas[index].size == 0) return;
 	if(index < 0 || index >= MEM2_MAX) return;
+	if(mem2_areas[index].size == 0) return;
 
 	FILE *file = fopen("debug.txt", "a");
 	if(!file) return;

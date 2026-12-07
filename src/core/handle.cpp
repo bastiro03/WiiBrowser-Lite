@@ -242,7 +242,7 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
 
     if (button)
     {
-        while (!(userInput[0].wpad->btns_d & WPAD_BUTTON_B) && !choice && !App_Exiting())
+        while (!(userInput[0].wpad && (userInput[0].wpad->btns_d & WPAD_BUTTON_B)) && !choice && !App_Exiting())
         {
             HandleFormPad(NULL, NULL, &Form);
             usleep(100);
@@ -252,9 +252,9 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
                 {
                     if(bottone->outline==TEXT)
                     {
-                        size_t found=bottone->url.find("=")+1;
-                        if (found!=string::npos)
-                            bottone->url.erase(found);
+                        size_t eq=bottone->url.find("=");
+                        if (eq!=string::npos)
+                            bottone->url.erase(eq+1);
                         snprintf(save, sizeof(save), "%s", bottone->label->GetText());
                         OnScreenKeyboard(parentWindow, save, MAXLEN);
                         bottone->label->SetText(save);
@@ -313,13 +313,19 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
 
 void HandleFormPad(GuiButton *btnup, GuiButton *btndown, GuiWindow *mainWindow)
 {
-    if (userInput[0].wpad->btns_h & WPAD_BUTTON_UP)
+    (void)btnup;
+    (void)btndown;
+    const WPADData *wpad = userInput[0].wpad;
+    if (!wpad)
+        return;
+
+    if (wpad->btns_h & WPAD_BUTTON_UP)
     {
         usleep(15000);
         MoveAll(+1,25, mainWindow);
     }
 
-    if (userInput[0].wpad->btns_h & WPAD_BUTTON_DOWN)
+    if (wpad->btns_h & WPAD_BUTTON_DOWN)
     {
         usleep(15000);
         MoveAll(-1,25, mainWindow);
@@ -328,7 +334,11 @@ void HandleFormPad(GuiButton *btnup, GuiButton *btndown, GuiWindow *mainWindow)
 
 void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext, Indice Index, GuiWindow *mainWindow, GuiWindow *parentWindow)
 {
-    if (btnup->GetState() == STATE_CLICKED || (userInput[0].wpad->btns_h & WPAD_BUTTON_UP))
+    const WPADData *wpad = userInput[0].wpad;
+    const u32 btns_h = wpad ? wpad->btns_h : 0;
+    const u32 btns_d = wpad ? wpad->btns_d : 0;
+
+    if (btnup->GetState() == STATE_CLICKED || (btns_h & WPAD_BUTTON_UP))
     {
         usleep(15000);
         btnup->ResetState();
@@ -336,7 +346,7 @@ void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext
             MoveText(1,+1,25, Index);
     }
 
-    if (btndown->GetState() == STATE_CLICKED || (userInput[0].wpad->btns_h & WPAD_BUTTON_DOWN))
+    if (btndown->GetState() == STATE_CLICKED || (btns_h & WPAD_BUTTON_DOWN))
     {
         usleep(15000);
         btndown->ResetState();
@@ -344,7 +354,7 @@ void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext
             MoveText(1,-1,25, Index);
     }
 
-    if (hidden && userInput[0].wpad->btns_h & WPAD_BUTTON_LEFT)
+    if (hidden && (btns_h & WPAD_BUTTON_LEFT))
     {
         if (*offset<screenwidth)
         {
@@ -354,7 +364,7 @@ void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext
         }
     }
 
-    if (hidden && userInput[0].wpad->btns_h & WPAD_BUTTON_RIGHT)
+    if (hidden && (btns_h & WPAD_BUTTON_RIGHT))
     {
         if (*offset>-screenwidth)
         {
@@ -364,7 +374,7 @@ void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext
         }
     }
 
-    if (hidden && userInput[0].wpad->btns_h & WPAD_BUTTON_1)
+    if (hidden && (btns_h & WPAD_BUTTON_1))
     {
         char path[256];
 
@@ -382,7 +392,7 @@ void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext
         }
     }
 
-    if (userInput[0].wpad->btns_h & WPAD_BUTTON_2)
+    if (btns_h & WPAD_BUTTON_2)
     {
         if (*offset)
         {
@@ -393,21 +403,21 @@ void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext
         }
     }
 
-    if(userInput[0].wpad->btns_d & WPAD_BUTTON_B)
+    if(btns_d & WPAD_BUTTON_B)
     {
-        if(userInput[0].wpad->ir.valid)
+        if(wpad && wpad->ir.valid)
         {
-            x = userInput[0].wpad->ir.x;
-            y = userInput[0].wpad->ir.y;
+            x = wpad->ir.x;
+            y = wpad->ir.y;
         }
     }
 
-    if (userInput[0].wpad->btns_h & WPAD_BUTTON_B)
+    if (btns_h & WPAD_BUTTON_B)
     {
         usleep(15000);
-        if(userInput[0].wpad->ir.valid)
+        if(wpad && wpad->ir.valid)
         {
-            int dist = userInput[0].wpad->ir.y - y;
+            int dist = wpad->ir.y - y;
             if(dist > 200) dist = 200;
             else if (dist < -200) dist = -200;
 
@@ -430,61 +440,65 @@ void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext
 
 void HandleImgPad(GuiButton *btnup, GuiButton *btndown, GuiImage * image)
 {
-    if (btnup->GetState() == STATE_CLICKED || (userInput[0].wpad->btns_h & WPAD_BUTTON_UP))
+    const WPADData *wpad = userInput[0].wpad;
+    const u32 btns_h = wpad ? wpad->btns_h : 0;
+    const u32 btns_d = wpad ? wpad->btns_d : 0;
+
+    if (btnup->GetState() == STATE_CLICKED || (btns_h & WPAD_BUTTON_UP))
     {
-        if (userInput[0].wpad->btns_h & WPAD_BUTTON_UP)
+        if (btns_h & WPAD_BUTTON_UP)
             usleep(15000);
         btnup->ResetState();
         MoveWind(1,+1,25, image);
     }
 
-    if (btndown->GetState() == STATE_CLICKED || (userInput[0].wpad->btns_h & WPAD_BUTTON_DOWN))
+    if (btndown->GetState() == STATE_CLICKED || (btns_h & WPAD_BUTTON_DOWN))
     {
-        if (userInput[0].wpad->btns_h & WPAD_BUTTON_DOWN)
+        if (btns_h & WPAD_BUTTON_DOWN)
             usleep(15000);
         btndown->ResetState();
         MoveWind(1,-1,25, image);
     }
 
-    if (hidden && userInput[0].wpad->btns_h & WPAD_BUTTON_LEFT)
+    if (hidden && (btns_h & WPAD_BUTTON_LEFT))
     {
         usleep(15000);
         MoveWind(0,+1,25, image);
     }
 
-    if (hidden && userInput[0].wpad->btns_h & WPAD_BUTTON_RIGHT)
+    if (hidden && (btns_h & WPAD_BUTTON_RIGHT))
     {
         usleep(15000);
         MoveWind(0,-1,25, image);
     }
 
-    if (userInput[0].wpad->btns_h & WPAD_BUTTON_PLUS)
+    if (btns_h & WPAD_BUTTON_PLUS)
     {
         usleep(15000);
         image->SetScale(image->GetScale()+image->GetScale()/100*5);
     }
 
-    if (userInput[0].wpad->btns_h & WPAD_BUTTON_MINUS)
+    if (btns_h & WPAD_BUTTON_MINUS)
     {
         usleep(15000);
         image->SetScale(image->GetScale()-image->GetScale()/100*5);
     }
 
-    if(userInput[0].wpad->btns_d & WPAD_BUTTON_B)
+    if(btns_d & WPAD_BUTTON_B)
     {
-        if(userInput[0].wpad->ir.valid)
+        if(wpad && wpad->ir.valid)
         {
-            x = userInput[0].wpad->ir.x;
-            y = userInput[0].wpad->ir.y;
+            x = wpad->ir.x;
+            y = wpad->ir.y;
         }
     }
 
-    if (userInput[0].wpad->btns_h & WPAD_BUTTON_B)
+    if (btns_h & WPAD_BUTTON_B)
     {
         usleep(15000);
-        if(userInput[0].wpad->ir.valid)
+        if(wpad && wpad->ir.valid)
         {
-            int distx = userInput[0].wpad->ir.x - x;
+            int distx = wpad->ir.x - x;
             if(distx > 200) distx = 200;
             else if (distx < -200) distx = -200;
 
@@ -493,7 +507,7 @@ void HandleImgPad(GuiButton *btnup, GuiButton *btndown, GuiImage * image)
             else if (distx < -10)
                 MoveWind(0,+1,distx/8, image);
 
-            int disty = userInput[0].wpad->ir.y - y;
+            int disty = wpad->ir.y - y;
             if(disty > 200) disty = 200;
             else if (disty < -200) disty = -200;
 
@@ -617,7 +631,7 @@ void hideBar(GuiWindow *mainWindow, GuiWindow *parentWindow)
     if (Toolbar)
     {
         Toolbar->SetEffect(EFFECT_SLIDE_BOTTOM | EFFECT_SLIDE_OUT, 20);
-        while(Toolbar->GetEffect() > 0) usleep(100);
+        while(!App_Exiting() && Toolbar->GetEffect() > 0) usleep(100);
         HaltGui();
         parentWindow->Remove(Toolbar);
         mainWindow->SetState(STATE_DEFAULT);
@@ -627,30 +641,41 @@ void hideBar(GuiWindow *mainWindow, GuiWindow *parentWindow)
     hidden=true;
 }
 
+void CleanupToolbar()
+{
+    delete Toolbar;
+    Toolbar = NULL;
+    hidden = true;
+}
+
 void HandleMenuBar(string *link, char* url, char* orig, char *title, int *choice, int img, GuiWindow *mainWindow, GuiWindow *parentWindow)
 {
-    if (!(userInput[0].wpad->btns_h & WPAD_BUTTON_B))
+    const WPADData *wpad = userInput[0].wpad;
+    const u32 btns_h = wpad ? wpad->btns_h : 0;
+    const u32 btns_d = wpad ? wpad->btns_d : 0;
+
+    if (!(btns_h & WPAD_BUTTON_B))
     {
-        if ((img ? userInput[0].wpad->btns_d & WPAD_BUTTON_1 : userInput[0].wpad->btns_d & WPAD_BUTTON_PLUS) && hidden)
+        if ((img ? btns_d & WPAD_BUTTON_1 : btns_d & WPAD_BUTTON_PLUS) && hidden)
             showBar(mainWindow, parentWindow, url, orig);
-        if ((img ? userInput[0].wpad->btns_d & WPAD_BUTTON_2 : userInput[0].wpad->btns_d & WPAD_BUTTON_MINUS) && !hidden)
+        if ((img ? btns_d & WPAD_BUTTON_2 : btns_d & WPAD_BUTTON_MINUS) && !hidden)
             hideBar(mainWindow, parentWindow);
     }
 
     if (hidden)
     {
-        if ((userInput[0].wpad->btns_h & WPAD_BUTTON_B) && (userInput[0].wpad->btns_h & WPAD_BUTTON_RIGHT))
+        if ((btns_h & WPAD_BUTTON_B) && (btns_h & WPAD_BUTTON_RIGHT))
             *choice=1;
-        if ((userInput[0].wpad->btns_h & WPAD_BUTTON_B) && (userInput[0].wpad->btns_h & WPAD_BUTTON_DOWN))
+        if ((btns_h & WPAD_BUTTON_B) && (btns_h & WPAD_BUTTON_DOWN))
             *choice=2;
 
-        if ((userInput[0].wpad->btns_h & WPAD_BUTTON_B) && (userInput[0].wpad->btns_h & WPAD_BUTTON_UP))
+        if ((btns_h & WPAD_BUTTON_B) && (btns_h & WPAD_BUTTON_UP))
         {
             link->assign(url);
             *choice=1;
         }
 
-        if ((userInput[0].wpad->btns_h & WPAD_BUTTON_B) && (userInput[0].wpad->btns_h & WPAD_BUTTON_LEFT))
+        if ((btns_h & WPAD_BUTTON_B) && (btns_h & WPAD_BUTTON_LEFT))
         {
             if (strncmp(Settings.Homepage,"http",4))
                 link->assign("http://");
@@ -658,9 +683,9 @@ void HandleMenuBar(string *link, char* url, char* orig, char *title, int *choice
             *choice=1;
         }
 
-        if ((userInput[0].wpad->btns_h & WPAD_BUTTON_B) && (userInput[0].wpad->btns_h & WPAD_BUTTON_MINUS))
+        if ((btns_h & WPAD_BUTTON_B) && (btns_h & WPAD_BUTTON_MINUS))
         {
-            if (history->prec)
+            if (history && history->prec)
             {
                 history=history->prec;
                 link->assign(history->url);
@@ -668,9 +693,9 @@ void HandleMenuBar(string *link, char* url, char* orig, char *title, int *choice
             }
         }
 
-        if ((userInput[0].wpad->btns_h & WPAD_BUTTON_B) && (userInput[0].wpad->btns_h & WPAD_BUTTON_PLUS))
+        if ((btns_h & WPAD_BUTTON_B) && (btns_h & WPAD_BUTTON_PLUS))
         {
-            if (history->prox)
+            if (history && history->prox)
             {
                 history=history->prox;
                 link->assign(history->url);
@@ -734,7 +759,7 @@ void HandleMenuBar(string *link, char* url, char* orig, char *title, int *choice
         if (Toolbar->btnBack->GetState() == STATE_CLICKED)
         {
             Toolbar->btnBack->ResetState();
-            if (history->prec)
+            if (history && history->prec)
             {
                 history=history->prec;
                 link->assign(history->url);
@@ -745,7 +770,7 @@ void HandleMenuBar(string *link, char* url, char* orig, char *title, int *choice
         if (Toolbar->btnForward->GetState() == STATE_CLICKED)
         {
             Toolbar->btnForward->ResetState();
-            if (history->prox)
+            if (history && history->prox)
             {
                 history=history->prox;
                 link->assign(history->url);
@@ -774,7 +799,7 @@ int getTime(string url)
 
 string getUrl(int *choice, string url)
 {
-    int span,found;
+    size_t span, found;
     char *str;
 
     for(span = 0; (span = url.find("\"", span))!=string::npos;)
@@ -784,7 +809,7 @@ string getUrl(int *choice, string url)
 
     if ((str=strcasestr(url.c_str(), "url="))!=NULL)
     {
-        span = str-url.c_str();
+        span = (size_t)(str-url.c_str());
         while ((found=url.find("&#39;"))!=string::npos)
             url.erase (found,5);
         *choice=1;

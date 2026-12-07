@@ -43,13 +43,14 @@ size_t receiveFile(void *bytes, size_t size, size_t count, void *opaque)
     return written;
 }
 
-int progress(void *opaque, double total, double done, double, double)
+int progress(void *opaque, curl_off_t total, curl_off_t done, curl_off_t, curl_off_t)
 {
     if (stop || ExitAccepted || HWButton) return 1;
     Private *job = static_cast<Private *>(opaque);
     GuiScopedLock lock;
     if (!manager || !job->bar) return 1;
-    manager->SetProgress(job, total > 0 ? std::max(0.0, std::min(100.0, done * 100.0 / total)) : 0);
+    const double pct = total > 0 ? (static_cast<double>(done) * 100.0 / static_cast<double>(total)) : 0.0;
+    manager->SetProgress(job, static_cast<float>(std::max(0.0, std::min(100.0, pct))));
     return manager->CancelDownload(job->bar) ? 1 : 0;
 }
 
@@ -121,8 +122,8 @@ bool start(Private *job)
     curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, receiveFile);
     curl_easy_setopt(handle, CURLOPT_WRITEDATA, job);
     curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(handle, CURLOPT_PROGRESSFUNCTION, progress);
-    curl_easy_setopt(handle, CURLOPT_PROGRESSDATA, job);
+    curl_easy_setopt(handle, CURLOPT_XFERINFOFUNCTION, progress);
+    curl_easy_setopt(handle, CURLOPT_XFERINFODATA, job);
     if (curl_multi_add_handle(curl_multi, handle) != CURLM_OK) {
         GuiScopedLock lock;
         manager->RemoveBar(job->bar);

@@ -93,8 +93,10 @@ int isContainer(string name)
     return checkTag(container, name);
 }
 
-bool prevTagIs(tree<HTML::Node>::iterator it, string tag)
+bool prevTagIs(tree<HTML::Node>::iterator it, tree<HTML::Node>::iterator begin, string tag)
 {
+    if (it == begin)
+        return false;
     bool ret = false;
 
     if(equal((--it)->tagName(), tag))
@@ -449,7 +451,7 @@ Lista getTag(char * buffer, char * url)
                 else if (equal(it->tagName(), "img"))
                 {
                     // if(!prevTagIs(it, "img") && !open[a].open)
-                    if(!prevTagIs(it, "img") && !prevTagIs(it, "a"))
+                    if(!prevTagIs(it, dom.begin(), "img") && !prevTagIs(it, dom.begin(), "a"))
                     {
                         l1.push_back( {"return"});
                         open[text].open=false;

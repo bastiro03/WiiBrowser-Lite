@@ -120,6 +120,16 @@ class SourceChecks(unittest.TestCase):
         self.assertNotIn("#include <urlcode.h>", read("src/network/urlcode.c"))
         self.assertNotIn("#include <utils/timer.h>", read("external/libwiigui/gui.h"))
         self.assertIn("%parse-param {void *yyparam}", read("src/html_parser/css_syntax.y"))
+        sigslot = read("src/core/sigslot.h")
+        self.assertNotIn("static mutex_t m_mutex", sigslot)
+        self.assertNotIn("static mutex_t g_mutex", sigslot)
+        self.assertNotIn("LWP_MutexInit(&m_mutex, NULL)", sigslot)
+        self.assertNotIn("LWP_MutexInit(&g_mutex, NULL)", sigslot)
+        self.assertIn("LWP_MutexInit(&mtx, true)", sigslot)
+        main_src = read("src/core/main.cpp")
+        self.assertLess(main_src.index("SetupPads()"), main_src.index("WPAD_SetPowerButtonCallback"))
+        self.assertNotIn("NULL, 0, 70", read("src/html_parser/html.cpp"))
+        self.assertNotIn("free(xfb[0])", read("src/media/video.cpp"))
         for name in ("scripts/build_assets.py", "scripts/package.py", "scripts/clean.py", "tests/check_source.py"):
             ast.parse(read(name), filename=name)
 

@@ -28,6 +28,7 @@ extern "C" {
 void InitGUIThreads();
 void MainMenu(int menuitem);
 void StopGUIThreads();
+void DeinitGUIThreads();
 void Cleanup();
 
 void EnableVideoImg();

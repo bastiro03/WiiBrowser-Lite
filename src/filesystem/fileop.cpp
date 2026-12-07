@@ -188,8 +188,8 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, size
 						fileBrowser.TriggerUpdate();
 
                         if(strlen(browser.dir) > 1)
-                            sprintf(fullpath, "%s%s/", rootdir, browser.dir+1); // print current path
-                        else sprintf(fullpath, "%s", rootdir); // print current path
+                            snprintf(fullpath, sizeof(fullpath), "%s%s/", rootdir, browser.dir+1); // print current path
+                        else snprintf(fullpath, sizeof(fullpath), "%s", rootdir); // print current path
 
                         if (!wbl::copyString(temp, sizeof(temp), fullpath)) temp[0] = 0;
                         URL.SetText(strchr(temp, '/'));
@@ -205,8 +205,8 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, size
 					ShutoffRumble();
 					// load file
 					if(strlen(browser.dir) > 1)
-                        sprintf(fullpath, "%s%s/%s", rootdir, browser.dir+1, browserList[browser.selIndex].filename); // print current path
-                    else sprintf(fullpath, "%s%s", rootdir, browserList[browser.selIndex].filename); // print current path
+                        snprintf(fullpath, sizeof(fullpath), "%s%s/%s", rootdir, browser.dir+1, browserList[browser.selIndex].filename); // print current path
+                    else snprintf(fullpath, sizeof(fullpath), "%s%s", rootdir, browserList[browser.selIndex].filename); // print current path
 
                     if (!wbl::copyString(temp, sizeof(temp), fullpath)) temp[0] = 0;
                     URL.SetText(strchr(temp, '/'));

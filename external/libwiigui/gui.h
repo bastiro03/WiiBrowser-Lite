@@ -582,7 +582,8 @@ class GuiWindow : public GuiElement
 		void ResetState();
 		//!Sets the window's state
 		//!\param s State
-		void SetState(int s);
+		//!\param c Controller channel (0-3, -1 = none)
+		void SetState(int s, int c = -1);
 		//!Gets the index of the GuiElement inside the window that is currently selected
 		//!\return index of selected GuiElement
 		int GetSelected();
@@ -880,6 +881,8 @@ class GuiTooltip : public GuiElement
 		void DrawTooltip();
 		//!Resets the text for all contained elements
 		void ResetText();
+		//!Frees shared static tooltip images during application teardown
+		static void CleanupSharedImages();
 		time_t time1, time2; //!< Tooltip times
 		time_t time3, time4; //!< Tooltip timeouts
 

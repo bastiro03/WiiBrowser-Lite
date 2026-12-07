@@ -103,7 +103,7 @@ size_t receiveHeader(void *contents, size_t size, size_t count, void *opaque)
     } catch (...) { return 0; } // Never unwind a C++ exception through libcurl.
 }
 
-int progress(void *opaque, double, double, double, double)
+int progress(void *opaque, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 {
     Cancellation *cancellation = static_cast<Cancellation *>(opaque);
     return App_Exiting() || (cancellation && cancellation->test && cancellation->test(cancellation->context)) || CancelDownload();
@@ -118,9 +118,9 @@ block request(CURL *handle, const char *url, const char *body, FILE *file,
     ConfigureHttp(handle, url);
     Response response;
     curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(handle, CURLOPT_PROGRESSFUNCTION, progress);
+    curl_easy_setopt(handle, CURLOPT_XFERINFOFUNCTION, progress);
     Cancellation cancellation = {cancelled, context};
-    curl_easy_setopt(handle, CURLOPT_PROGRESSDATA, &cancellation);
+    curl_easy_setopt(handle, CURLOPT_XFERINFODATA, &cancellation);
     if (body) {
         curl_easy_setopt(handle, CURLOPT_POSTFIELDS, body);
         curl_easy_setopt(handle, CURLOPT_POSTFIELDSIZE, static_cast<long>(strlen(body)));

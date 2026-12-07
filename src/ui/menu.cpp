@@ -10,6 +10,7 @@
 
 #include <gccore.h>
 #include <ogcsys.h>
+#include <ogc/cond.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,7 +48,9 @@ extern "C" {
 #define N               9
 
 static u8 loadstack[GUITH_STACK] ATTRIBUTE_ALIGN (32);
+#if WBL_ENABLE_UPDATER
 static u8 updatestack[GUITH_STACK] ATTRIBUTE_ALIGN (32);
+#endif
 static u8 guistack[GUITH_STACK] ATTRIBUTE_ALIGN (32);
 
 CURL *curl_handle;
@@ -82,7 +85,9 @@ static GuiButton * actionButton = NULL;
 
 static GuiImageData * SplashImage = NULL;
 static GuiImage * Splash = NULL;
+#ifdef MPLAYER
 static GuiImage * videoImg = NULL;
+#endif
 
 static GuiWindow * guiWindow = NULL;
 static GuiWindow * videoWindow = NULL;
@@ -97,13 +102,19 @@ static bool toggleManager = false;
 
 static volatile int updateThreadHalt = 0;
 static volatile int loadThreadHalt = 1;
-static mutex_t guiMutex;
+static volatile bool loadingActive = false;
+static mutex_t loadMutex = LWP_MUTEX_NULL;
+static cond_t loadCond = 0;
+static bool loadSyncReady = false;
+static mutex_t guiMutex = LWP_MUTEX_NULL;
 static bool guiMutexReady = false;
 static std::atomic<lwp_t> guiOwner(LWP_THREAD_NULL);
 static unsigned guiDepth = 0;
 static std::atomic<bool> guiReady(false);
 static std::atomic<bool> guiStop(false);
 static bool curlReady = false;
+
+extern void CleanupToolbar();
 
 // Non-blocking font error overlay (Q1/Q2: explicit but non-blocking, uses fallback fonts)
 static bool fontErrorOverlayShown = false;
@@ -303,7 +314,7 @@ extern "C" void DoMPlayerGuiDraw()
 
 void UpdatePointer()
 {
-    if(userInput[0].wpad && userInput[0].wpad->ir.valid)
+    if(userInput[0].wpad && userInput[0].wpad->ir.valid && pointer[0] && pointer[0]->GetImage())
         Menu_DrawImg(userInput[0].wpad->ir.x-48, userInput[0].wpad->ir.y-48,
                      96, 96, pointer[0]->GetImage(), userInput[0].wpad->ir.angle, 1, 1, 255, GX_TF_RGBA8);
 }
@@ -435,6 +446,10 @@ static GuiText * msgTxt = NULL;
 static void
 ProgressWindow(char *msg)
 {
+    if(loadThreadHalt > 0 || !mainWindow)
+        return;
+
+    loadingActive = true;
     GuiWindow promptWindow(556,244);
     promptWindow.SetAlignment(ALIGN_CENTRE, ALIGN_MIDDLE);
     promptWindow.SetPosition(0, -10);
@@ -444,31 +459,39 @@ ProgressWindow(char *msg)
     throbberImg.SetPosition(0, 40);
     throbberImg.SetScale(0.60);
 
-    msgTxt = new GuiText(msg, 20, (GXColor)
+    GuiText *localMsgTxt = new (std::nothrow) GuiText(msg, 20, (GXColor)
     {
         0, 0, 0, 255
     });
-    msgTxt->SetAlignment(ALIGN_CENTRE, ALIGN_TOP);
-    msgTxt->SetPosition(0, 73);
+    if (!localMsgTxt) {
+        loadingActive = false;
+        return;
+    }
+    localMsgTxt->SetAlignment(ALIGN_CENTRE, ALIGN_TOP);
+    localMsgTxt->SetPosition(0, 73);
 
-    promptWindow.Append(msgTxt);
+    promptWindow.Append(localMsgTxt);
     promptWindow.Append(&throbberImg);
 
-    if(loadThreadHalt > 0)
+    if(loadThreadHalt > 0) {
+        delete localMsgTxt;
+        loadingActive = false;
         return;
+    }
     float angle = 0;
 
     HaltGui();
+    msgTxt = localMsgTxt;
     int oldState = mainWindow->GetState();
     mainWindow->SetState(STATE_DISABLED);
     mainWindow->Append(&promptWindow);
     ResumeGui();
 
-    while(loadThreadHalt == 0)
+    while(loadThreadHalt == 0 && !App_Exiting())
     {
         progsleep = 100*1000;
 
-        while(progsleep > 0)
+        while(progsleep > 0 && loadThreadHalt == 0 && !App_Exiting())
         {
             usleep(THREAD_SLEEP);
             progsleep -= THREAD_SLEEP;
@@ -477,25 +500,34 @@ ProgressWindow(char *msg)
         angle += 90.0f;
         if(angle >= 360.0f)
             angle = 0;
-        throbberImg.SetAngle(angle);
+        {
+            GuiScopedLock lock;
+            throbberImg.SetAngle(angle);
+        }
     }
 
     HaltGui();
     mainWindow->Remove(&promptWindow);
     mainWindow->SetState(oldState);
+    msgTxt = NULL;
     ResumeGui();
 
-    delete(msgTxt);
-    msgTxt = NULL;
+    delete localMsgTxt;
+    loadingActive = false;
 }
 
 static void *LoadingThread (void *arg)
 {
+    (void)arg;
     while(1)
     {
-        if (loadThreadHalt == 1)
-            LWP_SuspendThread(loadthread);
-        if (loadThreadHalt == 2)
+        LWP_MutexLock(loadMutex);
+        while (loadThreadHalt == 1)
+            LWP_CondWait(loadCond, loadMutex);
+        int state = loadThreadHalt;
+        LWP_MutexUnlock(loadMutex);
+
+        if (state == 2)
             return NULL;
 
         ProgressWindow(Message);
@@ -506,14 +538,19 @@ static void *LoadingThread (void *arg)
 
 void ShowAction (const char *msg)
 {
-    snprintf(Message, sizeof(Message), "%s", msg ? msg : "");
+    if (!loadSyncReady)
+        return;
 
+    LWP_MutexLock(loadMutex);
+    snprintf(Message, sizeof(Message), "%s", msg ? msg : "");
     loadThreadHalt = 0;
-    LWP_ResumeThread (loadthread);
+    LWP_CondSignal(loadCond);
+    LWP_MutexUnlock(loadMutex);
 }
 
 void SetMessage (const char *msg)
 {
+    GuiScopedLock lock;
     if (!msgTxt)
         return;
 
@@ -524,11 +561,14 @@ void SetMessage (const char *msg)
 
 void CancelAction()
 {
-    if (loadthread == LWP_THREAD_NULL) return;
-    loadThreadHalt = 1;
+    if (!loadSyncReady || loadthread == LWP_THREAD_NULL) return;
+    LWP_MutexLock(loadMutex);
+    if (loadThreadHalt == 0) loadThreadHalt = 1;
+    LWP_CondSignal(loadCond);
+    LWP_MutexUnlock(loadMutex);
 
-    // wait for thread to finish
-    while(!LWP_ThreadIsSuspended(loadthread))
+    // wait for ProgressWindow to unwind
+    while(loadingActive && !App_Exiting())
         usleep(THREAD_SLEEP);
 }
 
@@ -537,8 +577,14 @@ void StopLoading()
     if(loadthread == LWP_THREAD_NULL)
         return;
 
-    loadThreadHalt = 2;
-    LWP_ResumeThread(loadthread);
+    if (loadSyncReady) {
+        LWP_MutexLock(loadMutex);
+        loadThreadHalt = 2;
+        LWP_CondSignal(loadCond);
+        LWP_MutexUnlock(loadMutex);
+    } else {
+        loadThreadHalt = 2;
+    }
 }
 
 /****************************************************************************
@@ -680,6 +726,7 @@ WindowPrompt(const char *title, const char *msg, const char *btn1Label, const ch
     return choice;
 }
 
+#if WBL_ENABLE_UPDATER
 /****************************************************************************
  * UpdateThread
  *
@@ -687,6 +734,7 @@ WindowPrompt(const char *title, const char *msg, const char *btn1Label, const ch
  ***************************************************************************/
 static void *UpdateThread (void *arg)
 {
+    (void)arg;
     struct update upd;
     char message[512];
     char caption[50];
@@ -725,6 +773,7 @@ static void *UpdateThread (void *arg)
     }
     return NULL;
 }
+#endif
 
 void ResumeUpdateThread()
 {
@@ -754,6 +803,7 @@ void StopUpdateThread()
  ***************************************************************************/
 static void *UpdateGUI (void *arg)
 {
+    (void)arg;
     int i;
 
     while(!guiStop)
@@ -761,40 +811,42 @@ static void *UpdateGUI (void *arg)
         if(!guiReady)
         {
             usleep(1000);
+            continue;
         }
-        else
         {
             GuiScopedLock frameLock;
-            if (!mainWindow) continue;
-            UpdatePads();
-            if (FrameTimer % 30 == 0) MountManager_Poll();
-            mainWindow->Draw();
-            mainWindow->DrawTooltip();
-            DrawFontErrorOverlay();
+            if (mainWindow)
+            {
+                UpdatePads();
+                if (FrameTimer % 30 == 0) MountManager_Poll();
+                mainWindow->Draw();
+                mainWindow->DrawTooltip();
+                DrawFontErrorOverlay();
 
 #ifdef HW_RVL
-            for(i=3; i >= 0; i--) // so that player 1's cursor appears on top!
-            {
-                if(userInput[i].wpad && userInput[i].wpad->ir.valid)
-                    Menu_DrawImg(userInput[i].wpad->ir.x-48, userInput[i].wpad->ir.y-48,
-                                 96, 96, pointer[i]->GetImage(), userInput[i].wpad->ir.angle, 1, 1, 255, GX_TF_RGBA8);
-                DoRumble(i);
-            }
+                for(i=3; i >= 0; i--) // so that player 1's cursor appears on top!
+                {
+                    if(userInput[i].wpad && userInput[i].wpad->ir.valid && pointer[i] && pointer[i]->GetImage())
+                        Menu_DrawImg(userInput[i].wpad->ir.x-48, userInput[i].wpad->ir.y-48,
+                                     96, 96, pointer[i]->GetImage(), userInput[i].wpad->ir.angle, 1, 1, 255, GX_TF_RGBA8);
+                    DoRumble(i);
+                }
 #endif
 
-            for(i=0; i < 4; i++)
-            {
-                mainWindow->Update(&userInput[i]);
-                if(userInput[i].wpad && (userInput[i].wpad->btns_d & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)))
+                for(i=0; i < 4; i++)
+                {
+                    mainWindow->Update(&userInput[i]);
+                    if(userInput[i].wpad && (userInput[i].wpad->btns_d & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)))
+                        ExitRequested = true; // exit program
+                    if (userInput[i].pad.btns_d & PAD_BUTTON_MENU) ExitRequested = true;
+                }
+
+                if(HWButton)
                     ExitRequested = true; // exit program
-                if (userInput[i].pad.btns_d & PAD_BUTTON_MENU) ExitRequested = true;
+                Menu_Render();
+
+                if (ExitRequested || HWButton) ExitAccepted = true;
             }
-
-            if(HWButton)
-                ExitRequested = true; // exit program
-            Menu_Render();
-
-            if (ExitRequested || HWButton) ExitAccepted = true;
         }
         usleep(1000); // Let lower-priority menu/worker mutex owners run.
     }
@@ -809,18 +861,27 @@ static void *UpdateGUI (void *arg)
 void
 InitGUIThreads()
 {
+    if (!sigslot::InitLwpMutex()) { ExitAccepted = true; return; }
     if (LWP_MutexInit(&guiMutex, true) != 0) { ExitAccepted = true; return; }
     guiMutexReady = true;
+    if (LWP_MutexInit(&loadMutex, false) != 0) { ExitAccepted = true; return; }
+    if (LWP_CondInit(&loadCond) != 0) {
+        LWP_MutexDestroy(loadMutex);
+        loadMutex = LWP_MUTEX_NULL;
+        ExitAccepted = true;
+        return;
+    }
+    loadSyncReady = true;
     guiStop = false;
     if(LWP_CreateThread(&guithread, UpdateGUI, NULL, guistack, GUITH_STACK, 70) != 0)
         guithread = LWP_THREAD_NULL;
 #if WBL_ENABLE_UPDATER
-    if(LWP_CreateThread(&updatethread, UpdateThread, NULL, updatestack, GUITH_STACK, 70) != 0)
+    if(LWP_CreateThread(&updatethread, UpdateThread, NULL, updatestack, GUITH_STACK, 50) != 0)
         updatethread = LWP_THREAD_NULL;
 #endif
-    if(LWP_CreateThread(&loadthread, LoadingThread, NULL, loadstack, GUITH_STACK, 70) != 0)
+    if(LWP_CreateThread(&loadthread, LoadingThread, NULL, loadstack, GUITH_STACK, 50) != 0)
         loadthread = LWP_THREAD_NULL;
-    if(LWP_CreateThread(&downloadthread, DownloadThread, NULL, downloadstack, GUITH_STACK, 70) != 0)
+    if(LWP_CreateThread(&downloadthread, DownloadThread, NULL, downloadstack, GUITH_STACK, 50) != 0)
         downloadthread = LWP_THREAD_NULL;
     if (guithread == LWP_THREAD_NULL || loadthread == LWP_THREAD_NULL || downloadthread == LWP_THREAD_NULL)
         ExitAccepted = true;
@@ -856,7 +917,30 @@ StopGUIThreads()
         if (LWP_GetSelf() != guithread) LWP_JoinThread(guithread, NULL);
         guithread = LWP_THREAD_NULL;
     }
+}
 
+void
+DeinitGUIThreads()
+{
+    if (loadSyncReady) {
+        loadSyncReady = false;
+        LWP_CondDestroy(loadCond);
+        loadCond = 0;
+        if (loadMutex != LWP_MUTEX_NULL) {
+            LWP_MutexDestroy(loadMutex);
+            loadMutex = LWP_MUTEX_NULL;
+        }
+    }
+    if (guiMutexReady) {
+        guiMutexReady = false;
+        guiDepth = 0;
+        guiOwner = LWP_THREAD_NULL;
+        if (guiMutex != LWP_MUTEX_NULL) {
+            LWP_MutexDestroy(guiMutex);
+            guiMutex = LWP_MUTEX_NULL;
+        }
+    }
+    sigslot::DeinitLwpMutex();
 }
 
 void ToggleButtons(GuiToolbar *toolbar, bool checkState)
@@ -1120,7 +1204,6 @@ void SetupGui()
     }
 
     if (!InitTransfers()) { ExitAccepted = true; return; }
-    LWP_ResumeThread(downloadthread);
     guiReady = true;
     ResumeGui();
 }
@@ -1239,7 +1322,7 @@ static int MenuBrowseDevice()
 						fileBrowser.fileList[0]->SetState(STATE_SELECTED);
 						fileBrowser.TriggerUpdate();
 
-						sprintf(fullpath, "%s%s", rootdir, browser.dir+1); // print current path
+						snprintf(fullpath, sizeof(fullpath), "%s%s", rootdir, browser.dir+1); // print current path
                         snprintf(path, sizeof(path), "%s", fullpath);
 						URL.SetText(fullpath);
 					}
@@ -1253,7 +1336,7 @@ static int MenuBrowseDevice()
 				{
 					ShutoffRumble();
 					// load file
-					sprintf(fullpath, "%s%s/%s", rootdir, browser.dir+1, browserList[browser.selIndex].filename); // print current path
+					snprintf(fullpath, sizeof(fullpath), "%s%s/%s", rootdir, browser.dir+1, browserList[browser.selIndex].filename); // print current path
                     snprintf(path, sizeof(path), "%s", fullpath);
 					URL.SetText(fullpath);
 				}
@@ -1678,11 +1761,9 @@ static int MenuSplash()
     mainWindow->Append(&Init);
     ResumeGui();
 
-    char myIP[16];
     int conn = 0;
     int menu = Settings.GetStartPage(new_page);
 
-    s32 ip;
     Init.SetEffect(EFFECT_ROTATE, 100, 90);
 
     InitNetwork();
@@ -1722,7 +1803,7 @@ void ShowDownloads()
 
     while(!App_Exiting())
     {
-        if (userInput[0].wpad->ir.valid)
+        if (userInput[0].wpad && userInput[0].wpad->ir.valid)
         {
             x = userInput[0].wpad->ir.x;
             y = userInput[0].wpad->ir.y;
@@ -1731,7 +1812,7 @@ void ShowDownloads()
                 break;
         }
 
-        if (userInput[0].wpad->btns_d & WPAD_BUTTON_B)
+        if (userInput[0].wpad && (userInput[0].wpad->btns_d & WPAD_BUTTON_B))
             break;
 
         usleep(100);
@@ -1883,7 +1964,7 @@ static int MenuHome()
         if (App->btnBack->GetState() == STATE_CLICKED)
         {
             App->btnBack->ResetState();
-            if (history->prec)
+            if (history && history->prec)
             {
                 history=history->prec;
                 snprintf(new_page, sizeof(new_page), "%s", history->url.c_str());
@@ -1895,7 +1976,7 @@ static int MenuHome()
         if (App->btnForward->GetState() == STATE_CLICKED)
         {
             App->btnForward->ResetState();
-            if (history->prox)
+            if (history && history->prox)
             {
                 history=history->prox;
                 snprintf(new_page, sizeof(new_page), "%s", history->url.c_str());
@@ -1911,7 +1992,7 @@ static int MenuHome()
         }
 
         else if(Right->Button->GetState() == STATE_CLICKED ||
-                userInput[0].wpad->btns_d & WPAD_BUTTON_PLUS)
+                (userInput[0].wpad && (userInput[0].wpad->btns_d & WPAD_BUTTON_PLUS)))
         {
             fadeAnim = EFFECT_SLIDE_OUT | EFFECT_SLIDE_LEFT;
             choice = MENU_TOPSITES;
@@ -2319,13 +2400,14 @@ static int MenuTopSites()
 
             if((i = findEmpty()) >= 0)
             {
-                strcpy(Settings.TopSites[i],prev_page);
-                Block[i].Label->SetText(Settings.GetUrl(i));
+                if(wbl::copyString(Settings.TopSites[i], 512, prev_page))
+                    Block[i].Label->SetText(Settings.GetUrl(i));
             }
         }
 
         else if(Left->Button->GetState() == STATE_CLICKED ||
-                App->btnWWW->GetState() == STATE_CLICKED || userInput[0].wpad->btns_d & WPAD_BUTTON_MINUS)
+                App->btnWWW->GetState() == STATE_CLICKED ||
+                (userInput[0].wpad && (userInput[0].wpad->btns_d & WPAD_BUTTON_MINUS)))
         {
             App->btnWWW->ResetState();
             fadeAnim = EFFECT_SLIDE_OUT | EFFECT_SLIDE_RIGHT;
@@ -2333,7 +2415,7 @@ static int MenuTopSites()
         }
 
         else if(Right->Button->GetState() == STATE_CLICKED ||
-                userInput[0].wpad->btns_d & WPAD_BUTTON_PLUS)
+                (userInput[0].wpad && (userInput[0].wpad->btns_d & WPAD_BUTTON_PLUS)))
         {
             fadeAnim = EFFECT_SLIDE_OUT | EFFECT_SLIDE_LEFT;
             choice = MENU_FAVORITES;
@@ -2368,7 +2450,8 @@ static int MenuTopSites()
                     if (j == i)
                         continue;
 
-                    if(userInput[0].wpad->ir.valid && Block[i].Block->IsInside(userInput[0].wpad->ir.x, userInput[0].wpad->ir.y) &&
+                    if(userInput[0].wpad && userInput[0].wpad->ir.valid &&
+                            Block[i].Block->IsInside(userInput[0].wpad->ir.x, userInput[0].wpad->ir.y) &&
                             Block[j].Block->IsInside(userInput[0].wpad->ir.x, userInput[0].wpad->ir.y))
                     {
                         SwapPos(Block, i, j);
@@ -2438,8 +2521,8 @@ struct page GetPage(int page)
             if(!elem)
                 break;
 
-            strcpy(temp.url, elem->url);
-            strcpy(temp.name, elem->name);
+            wbl::copyString(temp.url, sizeof(temp.url), elem->url);
+            wbl::copyString(temp.name, sizeof(temp.name), elem->name);
         }
         else
         {
@@ -2447,11 +2530,14 @@ struct page GetPage(int page)
             if(!item)
                 break;
 
-            strcpy(temp.url, item);
-            strcpy(temp.name, item);
+            wbl::copyString(temp.url, sizeof(temp.url), item);
+            wbl::copyString(temp.name, sizeof(temp.name), item);
         }
 
-        ret = (struct favorite*)realloc(ret, (i+1)*sizeof(struct favorite));
+        struct favorite *next = (struct favorite*)realloc(ret, (i+1)*sizeof(struct favorite));
+        if (!next)
+            break;
+        ret = next;
         ret[i++] = temp;
     }
 
@@ -2592,13 +2678,13 @@ static int MenuFavorites()
         usleep(THREAD_SLEEP);
 
         if(Left->Button->GetState() == STATE_CLICKED ||
-                userInput[0].wpad->btns_d & WPAD_BUTTON_MINUS)
+                (userInput[0].wpad && (userInput[0].wpad->btns_d & WPAD_BUTTON_MINUS)))
         {
             choice = MENU_HOME;
         }
 
         if(btnNext.GetState() == STATE_CLICKED ||
-                userInput[0].wpad->btns_d & WPAD_BUTTON_PLUS)
+                (userInput[0].wpad && (userInput[0].wpad->btns_d & WPAD_BUTTON_PLUS)))
         {
             currPage++;
 
@@ -2779,25 +2865,29 @@ void Init()
 
 void Cleanup()
 {
-    delete trigA;
-    delete bgImg;
+    CleanupToolbar();
 
-    delete SplashImage;
-    delete Splash;
-    delete mainWindow;
+    delete trigA; trigA = NULL;
+    delete bgImg; bgImg = NULL;
+    delete throbber; throbber = NULL;
 
-    delete Right;
-    delete Left;
-    delete App;
+    delete SplashImage; SplashImage = NULL;
+    delete Splash; Splash = NULL;
+    delete videoWindow; videoWindow = NULL;
+    delete mainWindow; mainWindow = NULL; guiWindow = NULL;
+
+    delete Right; Right = NULL;
+    delete Left; Left = NULL;
+    delete App; App = NULL;
 
     for (int i = 0; i < 4; i++)
     {
-        delete pointerData[i];
-        delete pointerGrabData[i];
+        delete pointerData[i]; pointerData[i] = NULL;
+        delete pointerGrabData[i]; pointerGrabData[i] = NULL;
+        pointer[i] = NULL;
     }
 
-    char cookies[256];
-    snprintf(cookies, sizeof(cookies), "%s/appdata/cookie.csv", Settings.AppPath);
+    GuiTooltip::CleanupSharedImages();
 
     /* setup cookies engine */
 #ifndef WIIFLOW
@@ -2816,7 +2906,6 @@ void Cleanup()
     }
     if (curlReady) curl_global_cleanup();
     curlReady = false;
-    mainWindow = NULL;
 }
 
 void MainMenu(int menu)

@@ -1,7 +1,16 @@
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "audio.h"
 #include "html.h"
+#include "html_helpers.h"
 #include "config.h"
+#include "httplib.h"
+#include "gui_lock.h"
+#include "safety.h"
+#include "file_io.h"
+#include "url_helper.h"
+#include <atomic>
 
 #define minwidth MIN(width, screenwidth-80)
 #define LEN 15
@@ -11,8 +20,8 @@ char tags [END][LEN] = {"html","head","body","base","meta","title","form","p","a
                         "br","img","h1","h2","h3","h4","h5","h6","b","big","blockquote","pre","td","dd","dt",/*"center",*/"li","cite","font"
                        };
 
-static int threadState;
-bool isRunning = false;
+static std::atomic<int> threadState(THREAD_RUN);
+static u8 imageWorkerStack[65536] ATTRIBUTE_ALIGN(32);
 
 static ListaDiImg img;
 static ListaDiBottoni btn;
@@ -20,92 +29,76 @@ static ListaDiBottoni btn;
 static GuiSound *btnSoundOver = NULL;
 static GuiTrigger *trigA = NULL;
 static GuiWindow * renderWindow = NULL;
+static bool imageCancelled(void *) { return threadState == THREAD_EXIT || App_Exiting(); }
 
 void ResumeThread(lwp_t thread)
 {
-    threadState=THREAD_RUN;
-    LWP_ResumeThread (thread);
+    (void)thread;
+    ResumeGui();
 }
 
 void HaltThread(lwp_t thread)
 {
-    threadState=THREAD_SUSPEND;
-    while(!LWP_ThreadIsSuspended(thread))   // wait for thread to finish
-        usleep(100);
+    (void)thread;
+    HaltGui();
 }
 
 static void *DownloadImage (void *arg)
 {
-    ListaDiImg lista;
-    isRunning=true;
     CURL *curl_img=curl_easy_init();
 
-    int width, height;
+    // Take ownership of heap base-URL copy (strdup'd by creator).
+    // Copy to std::string up-front so worker never touches caller stack.
+    char *baseUrl = (char *)arg;
+    std::string base = baseUrl ? baseUrl : "";
+    free(baseUrl);
 
-    while(threadState!=THREAD_EXIT)
-    {
-        if (threadState==THREAD_SUSPEND)
+    if (!curl_img) return NULL;
+    size_t textureBytes = 0;
+    while (threadState != THREAD_EXIT && !App_Exiting()) {
+        Image *item = NULL;
+        std::string source;
         {
-            LWP_SuspendThread(LWP_GetSelf());
-        }
-        else
-        {
-            usleep(100);
-            for (lista=img; !NoImg(lista); lista=lista->prox)
-            {
-                if (threadState==THREAD_EXIT || threadState==THREAD_SUSPEND) break;
-                if (!lista->fetched && !lista->img->GetImage() && lista->tag)
-                {
-                    string tmp=adjustUrl(lista->tag->attribute, *(char**)arg);
-                    struct block THREAD = downloadfile(curl_img, tmp.c_str(), NULL);
-                    if(THREAD.size>0 && strstr(THREAD.type, "image"))
-                    {
-                        lista->imgdata=new GuiImageData ((u8*)THREAD.data, THREAD.size);
-                        lista->img->SetImage(lista->imgdata);
-                        width = MIN(imageSize(lista->tag, lista->img).width, screenwidth-80);
-                        height = MIN(imageSize(lista->tag, lista->img).height, screenheight);
-                        lista->img->SetScale(width, height);
-                        lista->img->SetEffect(EFFECT_FADE, 50);
-                    }
-                    lista->fetched = true;
-                    free(THREAD.data);
+            GuiScopedLock lock;
+            for (Image *candidate = img; candidate; candidate = candidate->prox) {
+                if (!candidate->fetched && candidate->tag) {
+                    candidate->fetched = true;
+                    item = candidate;
+                    source = adjustUrl(candidate->tag->attribute, base.c_str());
+                    break;
                 }
             }
         }
+        if (!item) { usleep(10000); continue; }
+        block response = downloadfile(curl_img, source.c_str(), NULL, imageCancelled, NULL);
+        if (response.size > 0 && strstr(response.type, "image")) {
+            GuiImageData *decoded = new (std::nothrow) GuiImageData(reinterpret_cast<u8 *>(response.data), response.size);
+            GuiScopedLock lock;
+            const size_t length = decoded ? static_cast<size_t>(decoded->GetWidth()) * decoded->GetHeight() * 4 : 0;
+            if (threadState != THREAD_EXIT && decoded && decoded->GetImage() && length <= wbl::MaxImageBytes - textureBytes) {
+                textureBytes += length;
+                item->imgdata = decoded;
+                item->img->SetImage(decoded);
+                const int width = MIN(imageSize(item->tag, item->img).width, screenwidth - 80);
+                const int height = MIN(imageSize(item->tag, item->img).height, screenheight);
+                item->img->SetScale(width, height);
+                if (item->linkButton) item->linkButton->SetSize(width, height);
+                item->img->SetEffect(EFFECT_FADE, 50);
+            } else delete decoded;
+        }
+        free(response.data);
     }
-
     curl_easy_cleanup(curl_img);
-    isRunning=false;
     return NULL;
 }
 
 bool AddImage(Lista::iterator lista, char *url)
 {
-    bool ret = false;
-    string tmp = adjustUrl(lista->attribute, url);
-
-    if (imageSize(&(*lista), NULL).height < INT_MAX)    // height known
-    {
-        img = InsImg(img);
-        img->img = new GuiImage();
-        img->tag = &(*lista);
-
-        return true;
-    }
-
-    struct block IMAGE = downloadfile(curl_handle, tmp.c_str(), NULL);
-    if(IMAGE.size>0 && strstr(IMAGE.type, "image"))
-    {
-        img = InsImg(img);
-        img->imgdata = new GuiImageData((u8*)IMAGE.data, IMAGE.size);
-        img->img = new GuiImage(img->imgdata);
-        img->img->SetEffect(EFFECT_FADE, 50);
-
-        ret = true;
-    }
-
-    free(IMAGE.data);
-    return ret;
+    (void)url;
+    img = InsImg(img);
+    img->img = new GuiImage();
+    img->tag = &(*lista);
+    return true;
 }
 
 void AddButton(Lista::iterator lista, int type, GuiImage *image, void *arg)
@@ -115,7 +108,7 @@ void AddButton(Lista::iterator lista, int type, GuiImage *image, void *arg)
 
     switch (type)
     {
-        case ANCHOR:
+        case ANCHOR: {
             btn->label=new GuiText((char*)lista->value[*(int*)arg].text.c_str(), 20, (GXColor)
             {
                 0, 0, 255, 255
@@ -125,7 +118,8 @@ void AddButton(Lista::iterator lista, int type, GuiImage *image, void *arg)
             SetFont(btn->label, lista->value[*(int*)arg].mode);
 
             btn->label->SetPosition(0,0);
-            btn->tooltip=new GuiTooltip(lista->attribute.c_str());
+            const std::string caption = lista->attribute.substr(0, 256);
+            btn->tooltip=new GuiTooltip(caption.c_str());
             btn->btn=new GuiButton(btn->label->GetTextWidth(), 20);
             btn->btn->SetAlignment(ALIGN_LEFT, ALIGN_TOP);
             btn->btn->SetLabel(btn->label);
@@ -133,12 +127,14 @@ void AddButton(Lista::iterator lista, int type, GuiImage *image, void *arg)
             btn->btn->SetModel(ANCHOR);
             btn->url.assign(lista->attribute);
         break;
+        }
 
         case IMAGE:
             width = MIN(imageSize(&(*lista), image).width, screenwidth-80);
             height = MIN(imageSize(&(*lista), image).height, screenwidth-80);
 
             btn->btn=new GuiButton(width, height);
+            if (img) img->linkButton = btn->btn;
             btn->btn->SetAlignment(ALIGN_LEFT, ALIGN_TOP);
             btn->btn->SetPosition(image->GetXPosition(), image->GetYPosition());
             image->SetPosition(0, 0);
@@ -151,6 +147,7 @@ void AddButton(Lista::iterator lista, int type, GuiImage *image, void *arg)
 
         case FORM:
             btn->refs=&(*lista);
+            btn->ownedImage = image;
             btn->btn=new GuiButton(image->GetWidth(), image->GetHeight());
             btn->btn->SetAlignment(ALIGN_CENTRE, ALIGN_TOP);
             btn->btn->SetImage(image);
@@ -167,41 +164,10 @@ void AddButton(Lista::iterator lista, int type, GuiImage *image, void *arg)
     ResumeGui();
 }
 
-int knownType(char type[])
-{
-    if (!strcmp(type, "text/html") || strstr(type, "application/xhtml"))
-        return WEB;
-    if (strstr(type, "text"))
-        return TEXT;
-    if (strstr(type, "image"))
-        return IMAGE;
-    if (strstr(type, "video"))
-        return VIDEO;
-    return UNKNOWN;
-}
-
-bool nextItemIs(Lista::iterator list, Lista::iterator end, string item)
-{
-    bool ret = false;
-
-    if((++list) != end && list->name == item)
-        ret = true;
-
-    return ret;
-}
-
-bool prevItemIs(Lista::iterator list, string item)
-{
-    bool ret = false;
-
-    if((--list)->name == item)
-        ret = true;
-
-    return ret;
-}
-
 string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainWindow, char *url)
 {
+    const std::string navigationUrl = url ? url : "";
+    std::string documentBase = navigationUrl;
     static lwp_t thread = LWP_THREAD_NULL;
     char *title = NULL;
     renderWindow = mainWindow;
@@ -213,6 +179,9 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
     int type = knownType(HTML->type);
     int offset = 0, choice = 0;
     bool done = false;
+    u64 refreshAt = 0;
+    std::string refreshUrl;
+    size_t widgets = 0;
 
     GuiWindow *scrollWindow = new GuiWindow(50, screenheight-80);
     scrollWindow->SetAlignment(ALIGN_RIGHT, ALIGN_TOP);
@@ -223,6 +192,7 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
     GuiImage *image=NULL;
 
     GuiButton *btndown=NULL, *btnup=NULL;
+    ScrollResources scrollResources;
     Lista l1;
     Lista::iterator lista;
     ListaDiTesto text=InitText();
@@ -262,12 +232,35 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
     if (type == WEB)
     {
         l1=getTag((char*)HTML->data, url);
+        for (const Tag &tag : l1) {
+            if (tag.name == "base") {
+                const std::string resolved = parseUrl(tag.attribute, navigationUrl.c_str());
+                if (wbl::httpUrl(resolved)) documentBase = resolved;
+                break;
+            }
+        }
+        url = const_cast<char *>(documentBase.c_str()); // Borrowed, never resized.
         lista=l1.begin();
-        LWP_CreateThread (&thread, DownloadImage, (void*)&url, NULL, 0, 70);
+        // Pass a heap copy of the base URL: never hand the worker the
+        // address of this function's stack slot (&url).
+        char *baseCopy = strdup(url ? url : "");
+        if(baseCopy)
+        {
+            if(thread != LWP_THREAD_NULL)
+            {
+                // Previous page's worker already exited (THREAD_EXIT joins
+                // via isRunning below); reap handle before overwriting.
+                LWP_JoinThread(thread, NULL);
+                thread = LWP_THREAD_NULL;
+            }
+            if(LWP_CreateThread(&thread, DownloadImage, (void*)baseCopy, imageWorkerStack, sizeof(imageWorkerStack), 50) != 0)
+                free(baseCopy);
+        }
 
         unsigned int i;
-        while (!choice)
+        while (!choice && !App_Exiting())
         {
+            if (refreshAt && gettime() >= refreshAt) { link = refreshUrl; choice = 1; }
             Clear(renderWindow, Index, &first, &last, ext);
             if (!ext && Index)
                 ext=Index;
@@ -320,7 +313,7 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
 
                 else if (lista->name=="a")
                 {
-                    for(i=0; i<lista->value.size(); i++)
+                    for(i=0; i<lista->value.size() && widgets++ < 256; i++)
                     {
                         AddButton(lista, ANCHOR, NULL, &i);
                         btn->label->SetOffset(&offset);
@@ -351,7 +344,7 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
                         {
                             if(Doc.XPos+minwidth > (screenwidth-80))
                             {
-                                Doc.Height+=Index->screenSize;
+                                if (Index) Doc.Height+=Index->screenSize;
                                 Doc.XPos=0;
                             }
 
@@ -361,7 +354,7 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
                         }
                         else
                         {
-                            if(prevItemIs(lista, "img"))
+                            if(Index && prevItemIs(lista, l1.begin(), "img"))
                                 Doc.Height+=Index->screenSize;
 
                             img->img->SetPosition(offset+40, Doc.YPos+Doc.Height);
@@ -369,7 +362,7 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
                             Doc.XPos=minwidth;
                         }
 
-                        if(checkTag(lista->value[2].mode, "a"))
+                        if(lista->value.size() > 2 && checkTag(lista->value[2].mode, "a"))
                         {
                             AddButton(lista, IMAGE, img->img, NULL);
 
@@ -413,14 +406,18 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
 
                 else if (lista->name=="meta")
                 {
-                    if (!lista->value.empty())
-                        choice = HandleMeta(lista, &link, HTML);
+                    if (!lista->value.empty() && lista->value[0].text == "refresh") {
+                        const int delay = getTime(lista->attribute);
+                        int valid = 0;
+                        refreshUrl = getUrl(&valid, lista->attribute);
+                        if (delay >= 0 && valid)
+                            refreshAt = gettime() + secs_to_ticks(delay ? delay : 1);
+                    }
                 }
 
                 else if (lista->name=="base")
                 {
-                    url = (char*)realloc(url, lista->attribute.size()+1);
-                    strcpy(url, lista->attribute.c_str());
+                    // Already resolved before worker creation; caller owns URL.
                 }
 
                 else if (lista->name=="return")
@@ -443,7 +440,7 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
 
                 else
                 {
-                    for(i=0; i<lista->value.size(); i++)
+                    for(i=0; i<lista->value.size() && widgets++ < 256; i++)
                     {
                         text=InsText(text);
                         text->txt = new GuiText((char*)lista->value[i].text.c_str(), 20, (GXColor)
@@ -474,7 +471,7 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
                 lista++;
             }
 
-            else if (!done)
+            else if (!done && Settings.ShowThumbs)
             {
                 HaltGui();
                 DoMPlayerGuiDraw();
@@ -482,8 +479,8 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
                 ResumeGui();
 
                 int t = 0;
-                if ((t = Settings.FindUrl(new_page)) >= 0
-                        || (t = Settings.FindUrl(url)) >= 0)
+                if(video && ((t = Settings.FindUrl(new_page)) >= 0
+                        || (t = Settings.FindUrl(url)) >= 0))
                 {
                     Settings.Remove(t, 1);
                     Settings.Thumbnails[t] = video;
@@ -494,45 +491,51 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
 
             if (!btnup)
             {
-                DrawScroll (scrollWindow, &btndown, &btnup, btnSoundOver, trigA);
+                DrawScroll (scrollWindow, &btndown, &btnup, btnSoundOver, trigA, scrollResources);
                 HaltGui();
                 renderWindow->Append(scrollWindow);
                 ResumeGui();
             }
 
             HandleHtmlPad(&offset, btnup, btndown, ext, Index, renderWindow, parentWindow);
-            HandleMenuBar(&link, url, new_page, title, &choice, 0, renderWindow, parentWindow);
+            HandleMenuBar(&link, const_cast<char *>(navigationUrl.c_str()), new_page, title, &choice, 0, renderWindow, parentWindow);
 
             if (choice == 2)
             {
                 char path[260];
-                FILE *file;
 
                 if (!hidden)
                     hideBar(renderWindow, parentWindow);
 
-                if (GuiBrowser(renderWindow, parentWindow, path, "Save page"))
+                if (GuiBrowser(renderWindow, parentWindow, path, sizeof(path), "Save page"))
                 {
-                    correctPath(path, HTML->type, PAGE);
-                    file = fopen(path, "wb");
-                    save(HTML, file);
+                    if (correctPath(path, sizeof(path), HTML->type, PAGE) &&
+                        (!CheckFile(path) || WindowPrompt("Replace file?", path, "Replace", "Cancel"))) {
+                        if (!wbl::writeUserFile(path, HTML->data, HTML->size, true))
+                            WindowPrompt("Save failed", "No existing backup was overwritten; check .new/.bak files.", "OK", NULL);
+                    }
                 }
                 choice=0;
             }
 
             for (bottone=btn; !NoButton(bottone); bottone=bottone->prox)
             {
-                if(bottone->btn->GetState() == STATE_CLICKED)
+                if(bottone->btn && bottone->btn->GetState() == STATE_CLICKED)
                 {
                     bottone->btn->ResetState();
                     choice = 1;
                     if (bottone->refs)
                         choice=HandleForm(parentWindow, renderWindow, bottone);
-                    if (choice) link.assign(bottone->url);
+                    if (choice) {
+                        if (bottone->url.empty() && !bottone->refs) { choice = 0; continue; }
+                        link = parseUrl(bottone->url, url);
+                        if (bottone->post)
+                            SetNavigationPost(parseUrl(link, url), bottone->postBody);
+                    }
                 }
             }
         }
-        l1.clear();
+        // Tags and their form inputs stay alive until the image worker joins.
     }
 
     else if (type == IMAGE)
@@ -547,12 +550,12 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
         renderWindow->Append(image);
         ResumeGui();
 
-        DrawScroll (scrollWindow, &btndown, &btnup, btnSoundOver, trigA);
+        DrawScroll (scrollWindow, &btndown, &btnup, btnSoundOver, trigA, scrollResources);
         HaltGui();
         renderWindow->Append(scrollWindow);
         ResumeGui();
 
-        while (!choice)
+        while (!choice && !App_Exiting())
         {
             HandleImgPad(btnup, btndown, image);
             HandleMenuBar(&link, url, new_page, NULL, &choice, 1, renderWindow, parentWindow);
@@ -560,23 +563,24 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
             if (choice == 2)
             {
                 char path[260];
-                FILE *file;
 
                 if (!hidden)
                     hideBar(renderWindow, parentWindow);
 
-                if (GuiBrowser(renderWindow, parentWindow, path, "Save image"))
+                if (GuiBrowser(renderWindow, parentWindow, path, sizeof(path), "Save image"))
                 {
-                    correctPath(path, HTML->type, IMAGES);
-                    file = fopen(path, "wb");
-                    save(HTML, file);
+                    if (correctPath(path, sizeof(path), HTML->type, IMAGES) &&
+                        (!CheckFile(path) || WindowPrompt("Replace file?", path, "Replace", "Cancel"))) {
+                        if (!wbl::writeUserFile(path, HTML->data, HTML->size, true))
+                            WindowPrompt("Save failed", "No existing backup was overwritten; check .new/.bak files.", "OK", NULL);
+                    }
                 }
                 choice = 0;
             }
         }
 
         image->SetEffect(EFFECT_FADE, -50);
-        while (image->GetEffect()>0)
+        while (!App_Exiting() && image->GetEffect()>0)
             usleep(100);
 
         HaltGui();
@@ -603,29 +607,35 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
     if (!knownType(HTML->type))
     {
         char path[260];
-        FILE *file;
         choice = WindowPrompt("Download", "Do you want to save the page?", "Yes", "No");
 
         if (choice)
         {
-            if (GuiBrowser(NULL, parentWindow, path, "Save page"))
+            if (GuiBrowser(NULL, parentWindow, path, sizeof(path), "Save page"))
             {
-                correctPath(path, HTML->type, OTHER);
-                file = fopen(path, "wb");
-                save(HTML, file);
+                if (correctPath(path, sizeof(path), HTML->type, OTHER) &&
+                    (!CheckFile(path) || WindowPrompt("Replace file?", path, "Replace", "Cancel"))) {
+                    if (!wbl::writeUserFile(path, HTML->data, HTML->size, true))
+                        WindowPrompt("Save failed", "No existing backup was overwritten; check .new/.bak files.", "OK", NULL);
+                }
             }
         }
         usleep(100*1000);
     }
 
     threadState=THREAD_EXIT;
-    while (isRunning)
-        usleep(100);
+    if(thread != LWP_THREAD_NULL)
+    {
+        LWP_JoinThread(thread, NULL);
+        thread = LWP_THREAD_NULL;
+    }
 
     HaltGui();
     renderWindow->Remove(scrollWindow);
     ResumeGui();
     FreeMem(renderWindow, text, btn, img, Index);
+    for (Tag &tag : l1) DistruggiInput(tag.form.input);
+    l1.clear();
 
     if (!hidden)
         hideBar(renderWindow, parentWindow);
@@ -644,90 +654,5 @@ string DisplayHTML(struct block *HTML, GuiWindow *parentWindow, GuiWindow *mainW
     delete(btnSoundOver);
     delete(scrollWindow);
     delete(trigA);
-    return link;
-}
-
-void Clear(GuiWindow* mainWindow, Indice Index, Indice *first, Indice *last, Indice ext)
-{
-    if (NoIndex(*first)) *first=ext;
-    if (NoIndex(*last)) *last=Index;
-    if (*first && (*first)->elem->GetYPosition()+(*first)->screenSize <0)
-    {
-        (*first)->elem->SetVisible(false);
-        *first=(*first)->prec;
-    }
-    if (*last && (*last)->elem->GetYPosition()>screenheight+25)
-    {
-        (*last)->elem->SetVisible(false);
-        *last=(*last)->prox;
-    }
-}
-
-void SetFont(GuiText *text, vector<string> mode)
-{
-    if (checkTag(mode, "b") || checkTag(mode, "strong"))
-        text->SetFont(font_bold_ttf, font_bold_ttf_size);
-    if (checkTag(mode, "em") || checkTag(mode, "i"))
-        text->SetFont(font_italic_ttf, font_italic_ttf_size);
-}
-
-void DrawScroll (GuiWindow * mainWindow, GuiButton **btndown, GuiButton **btnup, GuiSound *btnSoundOver, GuiTrigger *trigA)
-{
-    GuiImageData *btnupOutline=new GuiImageData(scrollbar_arrowup_png, scrollbar_arrowup_png_size);
-    GuiImageData *btnupOutlineOver=new GuiImageData(scrollbar_arrowup_over_png, scrollbar_arrowup_over_png_size);
-    GuiImage *btnupImg=new GuiImage(btnupOutline);
-    GuiImage *btnupImgOver=new GuiImage(btnupOutlineOver);
-
-    *btnup=new GuiButton(btnupOutline->GetWidth(), btnupOutline->GetHeight());
-    (*btnup)->SetAlignment(ALIGN_RIGHT, ALIGN_TOP);
-    (*btnup)->SetPosition(-40, 20);
-
-    (*btnup)->SetImage(btnupImg);
-    (*btnup)->SetImageOver(btnupImgOver);
-    (*btnup)->SetSoundOver(btnSoundOver);
-    (*btnup)->SetTrigger(trigA);
-    (*btnup)->SetEffectGrow();
-
-    GuiImageData *btnOutline=new GuiImageData(scrollbar_arrowdown_png, scrollbar_arrowdown_png_size);
-    GuiImageData *btnOutlineOver=new GuiImageData(scrollbar_arrowdown_over_png, scrollbar_arrowdown_over_png_size);
-    GuiImage *btndownImg=new GuiImage(btnOutline);
-    GuiImage *btndownImgOver=new GuiImage(btnOutlineOver);
-
-    *btndown=new GuiButton(btnOutline->GetWidth(), btnOutline->GetHeight());
-    (*btndown)->SetAlignment(ALIGN_RIGHT, ALIGN_BOTTOM);
-    (*btndown)->SetPosition(-40, -40);
-    (*btndown)->SetImage(btndownImg);
-    (*btndown)->SetImageOver(btndownImgOver);
-    (*btndown)->SetSoundOver(btnSoundOver);
-    (*btndown)->SetTrigger(trigA);
-    (*btndown)->SetEffectGrow();
-
-    HaltGui();
-    mainWindow->Append(*btnup);
-    mainWindow->Append(*btndown);
-    ResumeGui();
-}
-
-void FreeMem(GuiWindow* mainWindow, ListaDiTesto text, ListaDiBottoni btn, ListaDiImg img, Indice Index)
-{
-    Indice temp, effect=NULL;
-    for (temp=Index; !NoIndex(temp); temp=temp->prox)
-    {
-        if (temp->elem->IsVisible())
-        {
-            temp->elem->SetEffect(EFFECT_SLIDE_BOTTOM | EFFECT_SLIDE_OUT, 50);
-            if(temp->content!=null) effect=temp;
-        }
-    }
-    if (effect) while (effect->elem->GetEffect()>0) usleep(100);
-
-    HaltGui();
-    for (temp=Index; !NoIndex(temp); temp=temp->prox)
-        mainWindow->Remove(temp->elem);
-    ResumeGui();
-
-    DistruggiText(text);
-    DistruggiButton(btn);
-    DistruggiImg(img);
-    DistruggiIndex(Index);
+    return link.empty() ? link : parseUrl(link, documentBase.c_str());
 }

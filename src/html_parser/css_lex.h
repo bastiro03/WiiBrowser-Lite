@@ -1,7 +1,5 @@
-#ifndef __CSS_LEX_H__
-#define __CSS_LEX_H__
-
-int init_yylex(const char *buffer, int buf_len);
-int end_yylex();
-
+#ifndef WIIBROWSER_CSS_LEX_H
+#define WIIBROWSER_CSS_LEX_H
+int init_yylex(const char *buffer, int length);
+int end_yylex(void);
 #endif

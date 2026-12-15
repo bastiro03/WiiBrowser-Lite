@@ -263,23 +263,31 @@ typedef struct
 	int volume;
 	int seek_time;
 
-	/* OGG buffer control */
-	short pcmout[2][READ_SAMPLES + MAX_PCMOUT * 2]; /* take 4k out of the data segment, not the stack */
+	/* OGG buffer control.
+	 * ASND DMAs directly from these buffers, so they must be 32-byte
+	 * aligned and flushed (DCFlushRange) before every ASND_AddVoice /
+	 * ASND_SetVoice call. See ogg_flush_pcm() below. */
+	short pcmout[2][READ_SAMPLES + MAX_PCMOUT * 2] ATTRIBUTE_ALIGN(32); /* take 4k out of the data segment, not the stack */
 	int pcmout_pos;
 	int pcm_indx;
 
 } private_data_ogg;
 
+static inline void ogg_flush_pcm(const void *buf, u32 bytes) {
+	u32 len = (bytes + 31) & ~31u;
+	if(len) DCFlushRange((void *)buf, len);
+}
+
 static private_data_ogg private_ogg;
 
 // OGG thread control
 
-#define STACKSIZE		8192
+#define STACKSIZE		32768
 
-static u8 oggplayer_stack[STACKSIZE];
+static u8 oggplayer_stack[STACKSIZE] ATTRIBUTE_ALIGN(32);
 static lwpq_t oggplayer_queue = LWP_TQUEUE_NULL;
 static lwp_t h_oggplayer = LWP_THREAD_NULL;
-static int ogg_thread_running = 0;
+static volatile int ogg_thread_running = 0;
 
 static void ogg_add_callback(int voice)
 {
@@ -294,6 +302,8 @@ static void ogg_add_callback(int voice)
 
 	if (private_ogg.pcm_indx >= READ_SAMPLES)
 	{
+		ogg_flush_pcm(private_ogg.pcmout[private_ogg.pcmout_pos],
+				(u32)private_ogg.pcm_indx << 1);
 		if (ASND_AddVoice(0,
 				(void *) private_ogg.pcmout[private_ogg.pcmout_pos],
 				private_ogg.pcm_indx << 1) == 0)
@@ -314,13 +324,14 @@ static void ogg_add_callback(int voice)
 	}
 }
 
-static void * ogg_player_thread(private_data_ogg * priv)
+static void * ogg_player_thread(void * arg)
 {
+	private_data_ogg *priv = (private_data_ogg *)arg;
 	int first_time = 1;
 	long ret;
 
-	//init
-	LWP_InitQueue(&oggplayer_queue);
+	if (oggplayer_queue == LWP_TQUEUE_NULL)
+		LWP_InitQueue(&oggplayer_queue);
 
 	priv[0].vi = ov_info(&priv[0].vf, -1);
 
@@ -400,6 +411,8 @@ static void * ogg_player_thread(private_data_ogg * priv)
 				first_time = 0;
 				if (priv[0].vi->channels == 2)
 				{
+					ogg_flush_pcm(priv[0].pcmout[priv[0].pcmout_pos],
+							(u32)priv[0].pcm_indx << 1);
 					ASND_SetVoice(0, VOICE_STEREO_16BIT, priv[0].vi->rate, 0,
 							(void *) priv[0].pcmout[priv[0].pcmout_pos],
 							priv[0].pcm_indx << 1, priv[0].volume,
@@ -410,6 +423,8 @@ static void * ogg_player_thread(private_data_ogg * priv)
 				}
 				else
 				{
+					ogg_flush_pcm(priv[0].pcmout[priv[0].pcmout_pos],
+							(u32)priv[0].pcm_indx << 1);
 					ASND_SetVoice(0, VOICE_MONO_16BIT, priv[0].vi->rate, 0,
 							(void *) priv[0].pcmout[priv[0].pcmout_pos],
 							priv[0].pcm_indx << 1, priv[0].volume,
@@ -477,9 +492,21 @@ int PlayOgg(const void *buffer, s32 len, int time_pos, int mode)
 		return -1;
 	}
 
-	if (LWP_CreateThread(&h_oggplayer, (void *) ogg_player_thread,
-			&private_ogg, oggplayer_stack, STACKSIZE, 80) == -1)
+	if (LWP_InitQueue(&oggplayer_queue) != 0)
 	{
+		oggplayer_queue = LWP_TQUEUE_NULL;
+		ogg_thread_running = 0;
+		ov_clear(&private_ogg.vf);
+		private_ogg.fd = -1;
+		return -1;
+	}
+
+	if (LWP_CreateThread(&h_oggplayer, ogg_player_thread,
+			&private_ogg, oggplayer_stack, STACKSIZE, 50) != 0)
+	{
+		h_oggplayer = LWP_THREAD_NULL;
+		LWP_CloseQueue(oggplayer_queue);
+		oggplayer_queue = LWP_TQUEUE_NULL;
 		ogg_thread_running = 0;
 		ov_clear(&private_ogg.vf);
 		private_ogg.fd = -1;

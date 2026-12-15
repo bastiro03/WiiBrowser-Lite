@@ -1,6 +1,7 @@
-#pragma once
-#include "element.h"
-#include "table.h"
+#ifndef LH_EL_TABLE_H
+#define LH_EL_TABLE_H
+
+#include "html_tag.h"
 
 namespace litehtml
 {
@@ -11,23 +12,14 @@ namespace litehtml
 	};
 
 
-	class el_table : public element
+	class el_table : public html_tag
 	{
-		table_grid		m_grid;
-		css_length		m_css_border_spacing_x;
-		css_length		m_css_border_spacing_y;
-		int				m_border_spacing_x;
-		int				m_border_spacing_y;
 	public:
-		el_table(litehtml::document* doc);
-		virtual ~el_table();
+		explicit el_table(const std::shared_ptr<litehtml::document>& doc);
 
-		virtual int		render(int x, int y, int max_width);
-		virtual bool	appendChild(litehtml::element* el);
-		virtual void	parse_styles(bool is_reparse = false);
-		virtual void	draw(uint_ptr hdc, int x, int y, const position* clip);
-
-	protected:
-		virtual void	init();
+		bool appendChild(const litehtml::element::ptr& el) override;
+		void parse_attributes() override;
 	};
 }
+
+#endif  // LH_EL_TABLE_H

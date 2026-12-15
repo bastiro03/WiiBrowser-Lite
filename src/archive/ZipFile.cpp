@@ -31,10 +31,11 @@
 #include <string.h>
 #include <malloc.h>
 #include <sys/dir.h>
+#include <sys/param.h>
 
 #include "ZipFile.h"
-#include "../fileop.h"
-#include "../common.h"
+#include "fileop.h"
+#include "common.h"
 
 ZipFile::ZipFile(const char *filepath, short mode)
 {

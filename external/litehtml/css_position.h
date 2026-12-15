@@ -1,4 +1,6 @@
-#pragma once
+#ifndef LH_CSS_POSITION_H
+#define LH_CSS_POSITION_H
+
 #include "css_length.h"
 
 namespace litehtml
@@ -9,26 +11,18 @@ namespace litehtml
 		css_length	y;
 		css_length	width;
 		css_length	height;
-
-		css_position()
-		{
-
-		}
-
-		css_position(const css_position& val)
-		{
-			x		= val.x;
-			y		= val.y;
-			width	= val.width;
-			height	= val.height;
-		}
-
-		void operator=(const css_position& val)
-		{
-			x		= val.x;
-			y		= val.y;
-			width	= val.width;
-			height	= val.height;
-		}
 	};
+
+	struct css_size
+	{
+		css_length	width;
+		css_length	height;
+
+		css_size() = default;
+		css_size(css_length width, css_length height) : width(width), height(height) {}
+	};
+
+	using size_vector = std::vector<css_size>;
 }
+
+#endif  // LH_CSS_POSITION_H

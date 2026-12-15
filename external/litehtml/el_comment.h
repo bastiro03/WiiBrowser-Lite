@@ -1,20 +1,25 @@
-#pragma once
+#ifndef LH_EL_COMMENT_H
+#define LH_EL_COMMENT_H
+
 #include "element.h"
 
 namespace litehtml
 {
 	class el_comment : public element
 	{
-		std::wstring	m_text;
+		string	m_text;
 	public:
-		el_comment(litehtml::document* doc);
-		virtual ~el_comment();
+		explicit el_comment(const std::shared_ptr<document>& doc);
 
-		virtual void				get_text(std::wstring& text);
-		virtual void				set_data(const wchar_t* data);
-
-		virtual void				apply_stylesheet(const litehtml::css& stylesheet);
-		virtual void				parse_styles(bool is_reparse);
-		virtual int					get_base_line();
+		bool is_comment() const override;
+		void get_text(string& text) override;
+		void set_data(const char* data) override;
+		std::shared_ptr<render_item> create_render_item(const std::shared_ptr<render_item>& /*parent_ri*/) override
+		{
+			// Comments are not rendered
+			return nullptr;
+		}
 	};
 }
+
+#endif  // LH_EL_COMMENT_H

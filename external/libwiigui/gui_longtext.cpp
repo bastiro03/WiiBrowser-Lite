@@ -16,6 +16,7 @@
  ****************************************************************************/
 #include "gui_longtext.h"
 #include "FreeTypeGX.h"
+#include "gui_lock.h"
 
 extern FreeTypeGX * fontSystem[];
 
@@ -51,6 +52,7 @@ GuiLongText::~GuiLongText()
 
 void GuiLongText::SetText(const char * t)
 {
+    GuiScopedLock lock;
 	GuiText::SetText(t);
 
 	if(text) {
@@ -60,6 +62,7 @@ void GuiLongText::SetText(const char * t)
 
 void GuiLongText::SetText(const wchar_t * t)
 {
+    GuiScopedLock lock;
 	GuiText::SetWText((wchar_t *)t);
 
 	if(text) {
@@ -92,7 +95,7 @@ void GuiLongText::SetTextPos(int pos)
 
 	for(u32 i = 0; i < TextLines.size(); i++)
 	{
-		int curDiff = abs(TextLines[i] - pos);
+		int curDiff = abs((int)TextLines[i] - pos);
 		if(curDiff < diff)
 		{
 			diff = curDiff;
@@ -198,10 +201,13 @@ void GuiLongText::CheckMaxLineWidth(int iPos)
 
 	int ch = iPos;
 	int lineWidth = 0;
+	FreeTypeGX *face = (currentSize >= 0 && currentSize <= MAX_FONT_SIZE && fontSystem[currentSize] && fontSystem[currentSize]->isValid())
+		? fontSystem[currentSize] : NULL;
 
 	while(text[ch] && text[ch] != '\n')
 	{
-		lineWidth +=  fontSystem[currentSize]->getCharWidth(text[ch]);
+		if (face)
+			lineWidth += face->getCharWidth(text[ch]);
 		ch++;
 	}
 
@@ -250,6 +256,7 @@ void GuiLongText::PreviousLine()
 
 void GuiLongText::CalcLineOffsets()
 {
+    GuiScopedLock lock;
 	TextLines.clear();
 	TextLines.push_back(0);
 
@@ -259,7 +266,8 @@ void GuiLongText::CalcLineOffsets()
 
 	while(text[ch])
 	{
-		lineWidth +=  fontSystem[currentSize]->getCharWidth(text[ch]);
+        FreeTypeGX *face = currentSize >= 0 && currentSize <= MAX_FONT_SIZE ? fontSystem[currentSize] : NULL;
+        if (face && face->isValid()) lineWidth += face->getCharWidth(text[ch]);
 
 		if(text[ch] == '\n')
 		{
@@ -281,8 +289,8 @@ void GuiLongText::CalcLineOffsets()
 
 void GuiLongText::Draw()
 {
-    textDynNum = TextLines.size();
-	if((u32)curLineStart >= TextLines.size())
+    GuiScopedLock lock;
+	if(!text || (u32)curLineStart >= TextLines.size())
 		return;
 
 	if(!this->IsVisible())
@@ -292,6 +300,9 @@ void GuiLongText::Draw()
 	c.a = this->GetAlpha();
 
 	currentSize = size*GetScale();
+    if (currentSize < 1) currentSize = 1;
+    if (currentSize > MAX_FONT_SIZE) currentSize = MAX_FONT_SIZE;
+    if (!fontSystem[currentSize] || !fontSystem[currentSize]->isValid()) return;
 
 	(font ? font : fontSystem[currentSize])->drawLongText(this->GetLeft(), this->GetTop(),
 			&text[TextLines[curLineStart]], c, alignmentHor | alignmentVert, currentSize + 5,

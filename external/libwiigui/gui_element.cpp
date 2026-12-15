@@ -34,6 +34,8 @@ GuiElement::GuiElement()
 	trigger[1] = NULL;
 	trigger[2] = NULL;
 	parentElement = NULL;
+	prev = 0;
+	now = 0;
 	rumble = true;
 	selectable = false;
 	clickable = false;

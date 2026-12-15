@@ -10,12 +10,15 @@
 
 #include <gccore.h>
 #include <ogcsys.h>
+#include <ogc/cond.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <atomic>
 #include <wiiuse/wpad.h>
 
+#include "httplib.h"
 #include "liste.h"
 #include "main.h"
 #include "input.h"
@@ -26,11 +29,17 @@
 #include "fileop.h"
 #include "filelist.h"
 
-#include "textoperations/texteditor.h"
+#include "FreeTypeGX.h"
+#include "TextEditor.h"
 #include "config.h"
+#include "url_helper.h"
+#include "safety.h"
+#include "file_io.h"
+#include "gui_lock.h"
+#include "devmount.h"
 
 extern "C" {
-#include "mplayer/stream/url.h"
+#include "url.h"
 #include "urlcode.h"
 }
 
@@ -39,7 +48,9 @@ extern "C" {
 #define N               9
 
 static u8 loadstack[GUITH_STACK] ATTRIBUTE_ALIGN (32);
+#if WBL_ENABLE_UPDATER
 static u8 updatestack[GUITH_STACK] ATTRIBUTE_ALIGN (32);
+#endif
 static u8 guistack[GUITH_STACK] ATTRIBUTE_ALIGN (32);
 
 CURL *curl_handle;
@@ -49,8 +60,8 @@ CURLSH *curl_share;
 mutex_t m_mutex;
 History history;
 
-char new_page[MAXLEN];
-static char prev_page[MAXLEN];
+char new_page[wbl::MaxUrl + 1];
+static char prev_page[wbl::MaxUrl + 1];
 static char Message[MAXLEN];
 
 static int fadeAnim;
@@ -74,7 +85,9 @@ static GuiButton * actionButton = NULL;
 
 static GuiImageData * SplashImage = NULL;
 static GuiImage * Splash = NULL;
+#ifdef MPLAYER
 static GuiImage * videoImg = NULL;
+#endif
 
 static GuiWindow * guiWindow = NULL;
 static GuiWindow * videoWindow = NULL;
@@ -84,68 +97,94 @@ static lwp_t guithread = LWP_THREAD_NULL;
 static lwp_t updatethread = LWP_THREAD_NULL;
 static lwp_t loadthread = LWP_THREAD_NULL;
 
-static bool guiHalt = true;
+static volatile bool guiHalt = true;
 static bool toggleManager = false;
 
-static int updateThreadHalt = 0;
-static int loadThreadHalt = 1;
+static volatile int updateThreadHalt = 0;
+static volatile int loadThreadHalt = 1;
+static volatile bool loadingActive = false;
+static mutex_t loadMutex = LWP_MUTEX_NULL;
+static cond_t loadCond = 0;
+static bool loadSyncReady = false;
+static mutex_t guiMutex = LWP_MUTEX_NULL;
+static bool guiMutexReady = false;
+static std::atomic<lwp_t> guiOwner(LWP_THREAD_NULL);
+static unsigned guiDepth = 0;
+static std::atomic<bool> guiReady(false);
+static std::atomic<bool> guiStop(false);
+static bool curlReady = false;
+
+extern void CleanupToolbar();
+
+// Non-blocking font error overlay (Q1/Q2: explicit but non-blocking, uses fallback fonts)
+static bool fontErrorOverlayShown = false;
+static u32 fontErrorOverlayStart = 0;
+#define FONT_ERROR_OVERLAY_DURATION_MS 10000 // 10s auto-dismiss, but keeps logging
+
+extern bool g_fontLoadFailed;
+extern "C" const char* GetFontErrorMsg();
+extern "C" bool IsFontLoadFailed();
+
+static void DrawFontErrorOverlay()
+{
+    if(!IsFontLoadFailed()) return;
+
+    // First time: log via OSReport already done in FreeTypeGX ctor
+    if(!fontErrorOverlayShown)
+    {
+        fontErrorOverlayShown = true;
+        fontErrorOverlayStart = ticks_to_millisecs(gettime());
+        // Also ensure visible in console for Dolphin
+        printf("Font overlay: %s\n", GetFontErrorMsg());
+    }
+
+    // Auto-dismiss after duration but keep g_fontLoadFailed for logging
+    u32 now = ticks_to_millisecs(gettime());
+    if(now - fontErrorOverlayStart > FONT_ERROR_OVERLAY_DURATION_MS)
+        return;
+
+    // Draw semi-transparent banner at top (non-blocking, does not halt GUI)
+    // Use Menu_DrawRectangle which works without freetype
+    Menu_DrawRectangle(0, 0, screenwidth, 28, (GXColor){0xCC, 0x00, 0x00, 0xDD}, 1);
+    // Draw border
+    Menu_DrawRectangle(0, 28, screenwidth, 2, (GXColor){0xFF, 0xFF, 0xFF, 0xFF}, 1);
+
+    // Try to render text via fallback fontSystem (bold/italic) if available
+    // Do not use GuiText to avoid recursion; use raw FreeTypeGX draw if valid
+    FreeTypeGX* fallback = nullptr;
+    for(int sz=14; sz<=24; sz++)
+    {
+        extern FreeTypeGX *fontSystem[];
+        if(fontSystem[sz] && fontSystem[sz]->isValid()) { fallback = fontSystem[sz]; break; }
+    }
+    if(!fallback)
+    {
+        for(int i=0;i<=MAX_FONT_SIZE;i++)
+        {
+            extern FreeTypeGX *fontSystem[];
+            if(fontSystem[i] && fontSystem[i]->isValid()) { fallback = fontSystem[i]; break; }
+        }
+    }
+    if(fallback)
+    {
+        const char* msg = GetFontErrorMsg();
+        char display[220];
+        snprintf(display, sizeof(display), "Font issue: %s (using fallback)", msg);
+        wchar_t* wmsg = charToWideChar(display);
+        if(wmsg)
+        {
+            // Centered, white text, shadow via double draw not needed
+            fallback->drawText(10, 18, wmsg, (GXColor){0xFF,0xFF,0xFF,0xFF});
+            delete[] wmsg;
+        }
+    }
+    // else: rectangle alone indicates error even without freetype (all fonts failed)
+}
 
 using namespace std;
 
-/****************************************************************************
- * Adjust urls
- ***************************************************************************/
-char *getHost(char *url)
-{
-    char *p=strchr (url, '/')+2;
-    char *c=strchr (p, '/');
-    if (c != NULL)
-        return strndup(url,(c+1)-url);
-    return url;
-}
-
-string getRoot(char *url)
-{
-    char *i=strchr (url, '/');
-    char *p=strrchr (i+2, '/');
-    string root(url);
-    if (p != NULL)
-        root.assign(url,(p+1)-url);
-    else root.append("/");
-    return root;
-}
-
-string adjustUrl(string link, const char* url)
-{
-    string result;
-    if (link.find("http://")==0 || link.find("https://")==0)
-        return link;
-    else if (link.at(0)=='/' && link.at(1)=='/')
-        result.assign("http:"); // https?
-    else if (link.at(0)=='/')
-    {
-        result=getHost((char*)url);
-        if (*result.rbegin()=='/')
-            link.erase(link.begin());
-    }
-    else result=getRoot((char*)url);
-    result.append(link);
-    return result;
-}
-
-string jumpUrl(string link, const char* url)
-{
-    string res(url, strlen(url));
-    res.append(link);
-    return res;
-}
-
-string parseUrl(string link, const char* url)
-{
-    if (link.at(0)=='#')
-        return jumpUrl(link, url);
-    return adjustUrl(link, url);
-}
+// Sprint 3.3: URL helpers extracted to src/utils/url_helper.*
+// (legacy getHost/adjustUrl wrappers now in url_helper.cpp)
 
 /****************************************************************************
  * Perform downloads
@@ -162,17 +201,21 @@ bool performDownload(file *hfile, char *url, struct block *html)
     if (choice)
     {
 #ifdef WIIFLOW
-        select = AutoDownloader(path);
+        select = AutoDownloader(path, sizeof(path));
         if(!select)
 #endif
-        select = GuiBrowser(NULL, mainWindow, path, "Download!");
+        select = GuiBrowser(NULL, mainWindow, path, sizeof(path), "Download!");
     }
 
     if (select)
     {
-        downloadPath(html, url, path);
-        hfile->file = fopen(path, "wb");
-        strcpy(hfile->name, path);
+        select = downloadPath(html, url, path, sizeof(path));
+        hfile->file = NULL;
+        hfile->overwrite = select && CheckFile(path);
+        if (hfile->overwrite)
+            select = WindowPrompt("Replace file?", path, "Replace", "Cancel") != 0;
+        if (select) select = wbl::copyString(hfile->name, sizeof(hfile->name), path);
+        if (!select) WindowPrompt("Download cancelled", "Invalid or oversized destination; no file was changed.", "OK", NULL);
     }
 
     free(html->data);
@@ -218,8 +261,11 @@ bool VideoImgVisible()
  ***************************************************************************/
 void ResumeGui()
 {
-    guiHalt = false;
-    LWP_ResumeThread (guithread);
+    if (!guiMutexReady) return;
+    if (guiOwner == LWP_GetSelf() && guiDepth) {
+        if (--guiDepth == 0) guiOwner = LWP_THREAD_NULL;
+        LWP_MutexUnlock(guiMutex);
+    }
 }
 
 /****************************************************************************
@@ -230,13 +276,31 @@ void ResumeGui()
  * This eliminates the possibility that the GUI is in the middle of accessing
  * an element that is being changed.
  ***************************************************************************/
+extern "C" bool HaltGuiEx(int timeoutMs)
+{
+    if (!guiMutexReady) return true;
+    for (int elapsed = 0; elapsed <= timeoutMs; ++elapsed) {
+        if (LWP_MutexTryLock(guiMutex) == 0) {
+            guiOwner = LWP_GetSelf();
+            ++guiDepth;
+            return true;
+        }
+        usleep(1000);
+    }
+    return false;
+}
+
 extern "C" void HaltGui()
 {
-    guiHalt = true;
+    if (!guiMutexReady) return;
+    LWP_MutexLock(guiMutex);
+    guiOwner = LWP_GetSelf();
+    ++guiDepth;
+}
 
-    // wait for thread to finish
-    while(!LWP_ThreadIsSuspended(guithread))
-        usleep(THREAD_SLEEP);
+static void ResumeGuiEx()
+{
+    ResumeGui();
 }
 
 extern "C" void DoMPlayerGuiDraw()
@@ -250,7 +314,7 @@ extern "C" void DoMPlayerGuiDraw()
 
 void UpdatePointer()
 {
-    if(userInput[0].wpad->ir.valid)
+    if(userInput[0].wpad && userInput[0].wpad->ir.valid && pointer[0] && pointer[0]->GetImage())
         Menu_DrawImg(userInput[0].wpad->ir.x-48, userInput[0].wpad->ir.y-48,
                      96, 96, pointer[0]->GetImage(), userInput[0].wpad->ir.angle, 1, 1, 255, GX_TF_RGBA8);
 }
@@ -382,6 +446,10 @@ static GuiText * msgTxt = NULL;
 static void
 ProgressWindow(char *msg)
 {
+    if(loadThreadHalt > 0 || !mainWindow)
+        return;
+
+    loadingActive = true;
     GuiWindow promptWindow(556,244);
     promptWindow.SetAlignment(ALIGN_CENTRE, ALIGN_MIDDLE);
     promptWindow.SetPosition(0, -10);
@@ -391,31 +459,39 @@ ProgressWindow(char *msg)
     throbberImg.SetPosition(0, 40);
     throbberImg.SetScale(0.60);
 
-    msgTxt = new GuiText(msg, 20, (GXColor)
+    GuiText *localMsgTxt = new (std::nothrow) GuiText(msg, 20, (GXColor)
     {
         0, 0, 0, 255
     });
-    msgTxt->SetAlignment(ALIGN_CENTRE, ALIGN_TOP);
-    msgTxt->SetPosition(0, 73);
+    if (!localMsgTxt) {
+        loadingActive = false;
+        return;
+    }
+    localMsgTxt->SetAlignment(ALIGN_CENTRE, ALIGN_TOP);
+    localMsgTxt->SetPosition(0, 73);
 
-    promptWindow.Append(msgTxt);
+    promptWindow.Append(localMsgTxt);
     promptWindow.Append(&throbberImg);
 
-    if(loadThreadHalt > 0)
+    if(loadThreadHalt > 0) {
+        delete localMsgTxt;
+        loadingActive = false;
         return;
+    }
     float angle = 0;
 
     HaltGui();
+    msgTxt = localMsgTxt;
     int oldState = mainWindow->GetState();
     mainWindow->SetState(STATE_DISABLED);
     mainWindow->Append(&promptWindow);
     ResumeGui();
 
-    while(loadThreadHalt == 0)
+    while(loadThreadHalt == 0 && !App_Exiting())
     {
         progsleep = 100*1000;
 
-        while(progsleep > 0)
+        while(progsleep > 0 && loadThreadHalt == 0 && !App_Exiting())
         {
             usleep(THREAD_SLEEP);
             progsleep -= THREAD_SLEEP;
@@ -424,25 +500,34 @@ ProgressWindow(char *msg)
         angle += 90.0f;
         if(angle >= 360.0f)
             angle = 0;
-        throbberImg.SetAngle(angle);
+        {
+            GuiScopedLock lock;
+            throbberImg.SetAngle(angle);
+        }
     }
 
     HaltGui();
     mainWindow->Remove(&promptWindow);
     mainWindow->SetState(oldState);
+    msgTxt = NULL;
     ResumeGui();
 
-    delete(msgTxt);
-    msgTxt = NULL;
+    delete localMsgTxt;
+    loadingActive = false;
 }
 
 static void *LoadingThread (void *arg)
 {
+    (void)arg;
     while(1)
     {
-        if (loadThreadHalt == 1)
-            LWP_SuspendThread(loadthread);
-        if (loadThreadHalt == 2)
+        LWP_MutexLock(loadMutex);
+        while (loadThreadHalt == 1)
+            LWP_CondWait(loadCond, loadMutex);
+        int state = loadThreadHalt;
+        LWP_MutexUnlock(loadMutex);
+
+        if (state == 2)
             return NULL;
 
         ProgressWindow(Message);
@@ -453,28 +538,37 @@ static void *LoadingThread (void *arg)
 
 void ShowAction (const char *msg)
 {
-    snprintf(Message, sizeof(Message), msg);
+    if (!loadSyncReady)
+        return;
 
+    LWP_MutexLock(loadMutex);
+    snprintf(Message, sizeof(Message), "%s", msg ? msg : "");
     loadThreadHalt = 0;
-    LWP_ResumeThread (loadthread);
+    LWP_CondSignal(loadCond);
+    LWP_MutexUnlock(loadMutex);
 }
 
 void SetMessage (const char *msg)
 {
+    GuiScopedLock lock;
     if (!msgTxt)
         return;
 
-    snprintf(Message, sizeof(Message), msg);
+    snprintf(Message, sizeof(Message), "%s", msg ? msg : "");
 
     msgTxt->SetText(msg);
 }
 
 void CancelAction()
 {
-    loadThreadHalt = 1;
+    if (!loadSyncReady || loadthread == LWP_THREAD_NULL) return;
+    LWP_MutexLock(loadMutex);
+    if (loadThreadHalt == 0) loadThreadHalt = 1;
+    LWP_CondSignal(loadCond);
+    LWP_MutexUnlock(loadMutex);
 
-    // wait for thread to finish
-    while(!LWP_ThreadIsSuspended(loadthread))
+    // wait for ProgressWindow to unwind
+    while(loadingActive && !App_Exiting())
         usleep(THREAD_SLEEP);
 }
 
@@ -483,8 +577,14 @@ void StopLoading()
     if(loadthread == LWP_THREAD_NULL)
         return;
 
-    loadThreadHalt = 2;
-    LWP_ResumeThread(loadthread);
+    if (loadSyncReady) {
+        LWP_MutexLock(loadMutex);
+        loadThreadHalt = 2;
+        LWP_CondSignal(loadCond);
+        LWP_MutexUnlock(loadMutex);
+    } else {
+        loadThreadHalt = 2;
+    }
 }
 
 /****************************************************************************
@@ -610,16 +710,15 @@ WindowPrompt(const char *title, const char *msg, const char *btn1Label, const ch
         else if(btn2.GetState() == STATE_CLICKED)
             choice = 0;
 
-        if(ExitRequested)
+        if(App_Exiting())
             choice = 0;
     }
 
     promptWindow.SetEffect(EFFECT_SLIDE_TOP | EFFECT_SLIDE_OUT, 50);
-    while(!ExitRequested && promptWindow.GetEffect() > 0)
+    while(!App_Exiting() && promptWindow.GetEffect() > 0)
         usleep(THREAD_SLEEP);
 
-    if(!ExitRequested)
-        HaltGui();
+    HaltGui();
 
     mainWindow->Remove(&promptWindow);
     mainWindow->SetState(STATE_DEFAULT);
@@ -627,6 +726,7 @@ WindowPrompt(const char *title, const char *msg, const char *btn1Label, const ch
     return choice;
 }
 
+#if WBL_ENABLE_UPDATER
 /****************************************************************************
  * UpdateThread
  *
@@ -634,6 +734,7 @@ WindowPrompt(const char *title, const char *msg, const char *btn1Label, const ch
  ***************************************************************************/
 static void *UpdateThread (void *arg)
 {
+    (void)arg;
     struct update upd;
     char message[512];
     char caption[50];
@@ -651,7 +752,7 @@ static void *UpdateThread (void *arg)
     if(strlen(upd.changelog) > 0)
     {
         sprintf(caption, "Changelog rev%d", upd.appversion);
-        sprintf(message, upd.changelog);
+        snprintf(message, sizeof(message), "%s", upd.changelog);
         longText = message;
     }
     else sprintf(caption, "An update is available!");
@@ -672,9 +773,13 @@ static void *UpdateThread (void *arg)
     }
     return NULL;
 }
+#endif
 
 void ResumeUpdateThread()
 {
+#if !WBL_ENABLE_UPDATER
+    return;
+#endif
     if(updatethread == LWP_THREAD_NULL || ExitRequested)
         return;
 
@@ -698,60 +803,52 @@ void StopUpdateThread()
  ***************************************************************************/
 static void *UpdateGUI (void *arg)
 {
-    int i, guiRun = 1;
+    (void)arg;
+    int i;
 
-    while(guiRun)
+    while(!guiStop)
     {
-        if(guiHalt)
+        if(!guiReady)
         {
-            LWP_SuspendThread(guithread);
+            usleep(1000);
+            continue;
         }
-        else
         {
-            UpdatePads();
-            mainWindow->Draw();
-            mainWindow->DrawTooltip();
+            GuiScopedLock frameLock;
+            if (mainWindow)
+            {
+                UpdatePads();
+                if (FrameTimer % 30 == 0) MountManager_Poll();
+                mainWindow->Draw();
+                mainWindow->DrawTooltip();
+                DrawFontErrorOverlay();
 
 #ifdef HW_RVL
-            for(i=3; i >= 0; i--) // so that player 1's cursor appears on top!
-            {
-                if(userInput[i].wpad->ir.valid)
-                    Menu_DrawImg(userInput[i].wpad->ir.x-48, userInput[i].wpad->ir.y-48,
-                                 96, 96, pointer[i]->GetImage(), userInput[i].wpad->ir.angle, 1, 1, 255, GX_TF_RGBA8);
-                DoRumble(i);
-            }
+                for(i=3; i >= 0; i--) // so that player 1's cursor appears on top!
+                {
+                    if(userInput[i].wpad && userInput[i].wpad->ir.valid && pointer[i] && pointer[i]->GetImage())
+                        Menu_DrawImg(userInput[i].wpad->ir.x-48, userInput[i].wpad->ir.y-48,
+                                     96, 96, pointer[i]->GetImage(), userInput[i].wpad->ir.angle, 1, 1, 255, GX_TF_RGBA8);
+                    DoRumble(i);
+                }
 #endif
 
-            for(i=0; i < 4; i++)
-            {
-                mainWindow->Update(&userInput[i]);
-                if(userInput[i].wpad->btns_d & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME))
-                    ExitRequested = true; // exit program
-            }
-
-            if(HWButton)
-                ExitRequested = true; // exit program
-            Menu_Render();
-
-            if(ExitRequested)
-                LWP_ResumeThread(downloadthread);
-
-            if(ExitAccepted)
-            {
-                for(i = guiRun = 0; i <= 255; i += 15)
+                for(i=0; i < 4; i++)
                 {
-                    mainWindow->Draw();
-                    Menu_DrawRectangle(0,0,screenwidth,screenheight,(GXColor)
-                    {
-                        0, 0, 0, (u8)i
-                    },1);
-                    Menu_Render();
+                    mainWindow->Update(&userInput[i]);
+                    if(userInput[i].wpad && (userInput[i].wpad->btns_d & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)))
+                        ExitRequested = true; // exit program
+                    if (userInput[i].pad.btns_d & PAD_BUTTON_MENU) ExitRequested = true;
                 }
-            }
 
-            if(ExitAccepted)
-                ExitApp();
+                if(HWButton)
+                    ExitRequested = true; // exit program
+                Menu_Render();
+
+                if (ExitRequested || HWButton) ExitAccepted = true;
+            }
         }
+        usleep(1000); // Let lower-priority menu/worker mutex owners run.
     }
     return NULL;
 }
@@ -764,10 +861,30 @@ static void *UpdateGUI (void *arg)
 void
 InitGUIThreads()
 {
-    LWP_CreateThread (&guithread, UpdateGUI, NULL, guistack, GUITH_STACK, 70);
-    LWP_CreateThread (&updatethread, UpdateThread, NULL, updatestack, GUITH_STACK, 70);
-    LWP_CreateThread (&loadthread, LoadingThread, NULL, loadstack, GUITH_STACK, 70);
-    LWP_CreateThread (&downloadthread, DownloadThread, NULL, downloadstack, GUITH_STACK, 70);
+    if (!sigslot::InitLwpMutex()) { ExitAccepted = true; return; }
+    if (LWP_MutexInit(&guiMutex, true) != 0) { ExitAccepted = true; return; }
+    guiMutexReady = true;
+    if (LWP_MutexInit(&loadMutex, false) != 0) { ExitAccepted = true; return; }
+    if (LWP_CondInit(&loadCond) != 0) {
+        LWP_MutexDestroy(loadMutex);
+        loadMutex = LWP_MUTEX_NULL;
+        ExitAccepted = true;
+        return;
+    }
+    loadSyncReady = true;
+    guiStop = false;
+    if(LWP_CreateThread(&guithread, UpdateGUI, NULL, guistack, GUITH_STACK, 70) != 0)
+        guithread = LWP_THREAD_NULL;
+#if WBL_ENABLE_UPDATER
+    if(LWP_CreateThread(&updatethread, UpdateThread, NULL, updatestack, GUITH_STACK, 50) != 0)
+        updatethread = LWP_THREAD_NULL;
+#endif
+    if(LWP_CreateThread(&loadthread, LoadingThread, NULL, loadstack, GUITH_STACK, 50) != 0)
+        loadthread = LWP_THREAD_NULL;
+    if(LWP_CreateThread(&downloadthread, DownloadThread, NULL, downloadstack, GUITH_STACK, 50) != 0)
+        downloadthread = LWP_THREAD_NULL;
+    if (guithread == LWP_THREAD_NULL || loadthread == LWP_THREAD_NULL || downloadthread == LWP_THREAD_NULL)
+        ExitAccepted = true;
 }
 
 void
@@ -796,12 +913,34 @@ StopGUIThreads()
 
     if(guithread != LWP_THREAD_NULL)
     {
-        ResumeGui();
-        LWP_JoinThread(guithread, NULL);
+        guiStop = true;
+        if (LWP_GetSelf() != guithread) LWP_JoinThread(guithread, NULL);
         guithread = LWP_THREAD_NULL;
     }
+}
 
-    // StopNetwork();
+void
+DeinitGUIThreads()
+{
+    if (loadSyncReady) {
+        loadSyncReady = false;
+        LWP_CondDestroy(loadCond);
+        loadCond = 0;
+        if (loadMutex != LWP_MUTEX_NULL) {
+            LWP_MutexDestroy(loadMutex);
+            loadMutex = LWP_MUTEX_NULL;
+        }
+    }
+    if (guiMutexReady) {
+        guiMutexReady = false;
+        guiDepth = 0;
+        guiOwner = LWP_THREAD_NULL;
+        if (guiMutex != LWP_MUTEX_NULL) {
+            LWP_MutexDestroy(guiMutex);
+            guiMutex = LWP_MUTEX_NULL;
+        }
+    }
+    sigslot::DeinitLwpMutex();
 }
 
 void ToggleButtons(GuiToolbar *toolbar, bool checkState)
@@ -901,16 +1040,41 @@ int OnScreenKeyboard(GuiWindow *keyboardWindow, char *var, u16 maxlen)
             save = 1;
         else if(cancelBtn.GetState() == STATE_CLICKED)
             save = 0;
+        else if(ExitRequested || HWButton)
+            save = 0;
+        else
+        {
+            // Allow B button / Home as cancel, and handle emulated IR edge: check both WPAD and GC
+            for(int i=0;i<4;i++)
+            {
+                if(userInput[i].wpad && (userInput[i].wpad->btns_d & (WPAD_BUTTON_B | WPAD_CLASSIC_BUTTON_B | WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)))
+                {
+                    save = 0;
+                    break;
+                }
+                if(PAD_ButtonsDown(i) & (PAD_BUTTON_B | PAD_BUTTON_MENU))
+                {
+                    save = 0;
+                    break;
+                }
+            }
+        }
     }
 
     if(save)
     {
+        GuiScopedLock snapshot;
         snprintf(var, maxlen, "%s", keyboard.kbtextstr);
     }
 
     keyboard.SetEffect(EFFECT_SLIDE_BOTTOM | EFFECT_SLIDE_OUT, 50);
-    while(keyboard.GetEffect() > 0)
+    int effectTries = 0;
+    while(keyboard.GetEffect() > 0 && effectTries < 300) // ~30ms*50 = cap 1.5s to avoid infinite slide
+    {
         usleep(THREAD_SLEEP);
+        effectTries++;
+        if(ExitRequested || HWButton) break;
+    }
 
     HaltGui();
     keyboardWindow->Remove(&keyboard);
@@ -1017,7 +1181,30 @@ void SetupGui()
     videoWindow = new GuiWindow(screenwidth, screenheight);
     videoWindow->Append(App);
 
-    LWP_ResumeThread(downloadthread);
+    // Ensure critical font sizes are primed before any GuiText is created
+    // on the download/GUI threads (prevents ISI 0x4E800020 from corrupted FT_Face)
+    {
+        extern FreeTypeGX *fontSystem[];
+        const int criticalSizes[] = {10, 12, 14, 16, 18, 20, 24, 28};
+        for(size_t i = 0; i < sizeof(criticalSizes)/sizeof(criticalSizes[0]); ++i)
+        {
+            int sz = criticalSizes[i];
+            if(sz > MAX_FONT_SIZE) continue;
+            if(!fontSystem[sz] || !fontSystem[sz]->isValid())
+            {
+                if(fontSystem[sz]) { delete fontSystem[sz]; fontSystem[sz] = nullptr; }
+                fontSystem[sz] = new (std::nothrow) FreeTypeGX(sz);
+                if(!fontSystem[sz] || !fontSystem[sz]->isValid())
+                {
+                    printf("SetupGui: Failed to prime font size %d\n", sz);
+                    // Non-fatal: GuiText will gracefully fall back to width 0
+                }
+            }
+        }
+    }
+
+    if (!InitTransfers()) { ExitAccepted = true; return; }
+    guiReady = true;
     ResumeGui();
 }
 
@@ -1050,8 +1237,8 @@ static int MenuBrowseDevice()
 
 	int menu = MENU_NONE;
 
-	sprintf(title, "Browse files");
-	bzero(path, sizeof(path));
+    snprintf(title, sizeof(title), "%s", "Browse files");
+    memset(path, 0, sizeof(path));
 
     GuiSound btnSoundOver(button_over_pcm, button_over_pcm_size, SOUND_PCM);
     GuiImageData Textbox(keyboard_textbox_png);
@@ -1105,16 +1292,18 @@ static int MenuBrowseDevice()
 	mainWindow->Append(&InsertURL);
 	ResumeGui();
 
-	while(menu == MENU_NONE)
+	while(menu == MENU_NONE && !App_Exiting())
 	{
 		usleep(THREAD_SLEEP);
 
         if(InsertURL.GetState() == STATE_CLICKED)
         {
             URL.SetScroll(SCROLL_NONE);
+            InsertURL.ResetState();
             OnScreenKeyboard(mainWindow, path, 256);
             URL.SetText(path);
             URL.SetScroll(SCROLL_HORIZONTAL);
+            InsertURL.ResetState();
         }
 
 		// update file browser based on arrow buttons
@@ -1133,8 +1322,8 @@ static int MenuBrowseDevice()
 						fileBrowser.fileList[0]->SetState(STATE_SELECTED);
 						fileBrowser.TriggerUpdate();
 
-						sprintf(fullpath, "%s%s", rootdir, browser.dir+1); // print current path
-						sprintf(path, fullpath);
+						snprintf(fullpath, sizeof(fullpath), "%s%s", rootdir, browser.dir+1); // print current path
+                        snprintf(path, sizeof(path), "%s", fullpath);
 						URL.SetText(fullpath);
 					}
 					else
@@ -1147,8 +1336,8 @@ static int MenuBrowseDevice()
 				{
 					ShutoffRumble();
 					// load file
-					sprintf(fullpath, "%s%s/%s", rootdir, browser.dir+1, browserList[browser.selIndex].filename); // print current path
-					sprintf(path, fullpath);
+					snprintf(fullpath, sizeof(fullpath), "%s%s/%s", rootdir, browser.dir+1, browserList[browser.selIndex].filename); // print current path
+                    snprintf(path, sizeof(path), "%s", fullpath);
 					URL.SetText(fullpath);
 				}
 			}
@@ -1180,13 +1369,13 @@ static int MenuAdvanced()
     bool changed = false;
 
     OptionList options;
-    sprintf(options.name[i++], "Render IFrames");
-    sprintf(options.name[i++], "Execute Lua scripts");
-    sprintf(options.name[i++], "Document.write");
-    sprintf(options.name[i++], "Proxy (url:port)");
+    snprintf(options.name[i++], sizeof(options.name[0]), "%s", "IFrames (unavailable)");
+    snprintf(options.name[i++], sizeof(options.name[0]), "%s", "Lua (unavailable)");
+    snprintf(options.name[i++], sizeof(options.name[0]), "%s", "Script rewriting (unavailable)");
+    snprintf(options.name[i++], sizeof(options.name[0]), "%s", "Proxy (url:port)");
     options.length = i;
 
-    sprintf(version, "WiiBrowser %s", Settings.Revision);
+    snprintf(version, sizeof(version), "WiiBrowser %s", Settings.Revision);
     GuiText titleTxt(version, 28, (GXColor)
     {
         0, 0, 0, 255
@@ -1280,7 +1469,7 @@ static int MenuAdvanced()
     char dataToSend[2048];
     memset(dataToSend, 0, sizeof(dataToSend));
 
-    while(menu == MENU_NONE)
+    while(menu == MENU_NONE && !App_Exiting())
     {
         usleep(THREAD_SLEEP);
         ret = optionBrowser.GetClickedOption();
@@ -1290,13 +1479,13 @@ static int MenuAdvanced()
         switch (ret)
         {
         case 0:
-            Settings.IFrame = !Settings.IFrame;
+            Settings.IFrame = false;
             break;
         case 1:
-            Settings.ExecLua = !Settings.ExecLua;
+            Settings.ExecLua = false;
             break;
         case 2:
-            Settings.DocWrite = !Settings.DocWrite;
+            Settings.DocWrite = false;
             break;
         case 3:
             OnScreenKeyboard(mainWindow, Settings.Proxy, 256);
@@ -1322,8 +1511,7 @@ static int MenuAdvanced()
         {
             if(strlen(dataToSend) > 0)
             {
-                postcomment(curl_handle, "Anonymous", dataToSend);
-                WindowPrompt("Send report", "Thanks, your comment was posted at: http://wiibrowser.altervista.org/", "Ok", NULL);
+                WindowPrompt("Report an issue", "Use the GitHub issue link in README. No report was transmitted.", "OK", NULL);
             }
 
             memset(dataToSend, 0, sizeof(dataToSend));
@@ -1333,7 +1521,7 @@ static int MenuAdvanced()
 
         if(postComment.GetState() == STATE_CLICKED)
         {
-            snprintf(dataToSend, 1024, Content.GetText());
+            snprintf(dataToSend, sizeof(dataToSend), "%s", Content.GetText());
             OnScreenKeyboard(mainWindow, dataToSend, 1024);
             Content.SetText(dataToSend);
             postComment.ResetState();
@@ -1341,15 +1529,15 @@ static int MenuAdvanced()
 
         if(backBtn.GetState() == STATE_CLICKED)
         {
-            if(changed)
-                Settings.Save(0);
+            if(changed && !Settings.Save(0))
+                WindowPrompt("Settings not saved", "Check storage and preserved .new/.bak recovery files.", "OK", NULL);
             menu = MENU_HOME;
         }
     }
 
     prevMenu = MENU_DEVELOPER;
     w.SetEffect(EFFECT_SLIDE_BOTTOM | EFFECT_SLIDE_OUT, 30);
-    while(w.GetEffect() > 0)
+    while(!App_Exiting() && w.GetEffect() > 0)
         usleep(THREAD_SLEEP);
 
     HaltGui();
@@ -1366,16 +1554,16 @@ static int MenuSettings()
     bool changed = false;
 
     OptionList options;
-    sprintf(options.name[i++], "Homepage");
-    sprintf(options.name[i++], "Download Folder");
-    sprintf(options.name[i++], "Show Tooltips");
-    sprintf(options.name[i++], "Show Thumbnails");
-    sprintf(options.name[i++], "Autoupdate");
-    sprintf(options.name[i++], "Language");
-    sprintf(options.name[i++], "Restore Session");
-    sprintf(options.name[i++], "Unzip Files");
-    sprintf(options.name[i++], "Click Sound");
-    sprintf(options.name[i++], "User Agent");
+    snprintf(options.name[i++], sizeof(options.name[0]), "%s", "Homepage");
+    snprintf(options.name[i++], sizeof(options.name[0]), "%s", "Download Folder");
+    snprintf(options.name[i++], sizeof(options.name[0]), "%s", "Show Tooltips");
+    snprintf(options.name[i++], sizeof(options.name[0]), "%s", "Show Thumbnails");
+    snprintf(options.name[i++], sizeof(options.name[0]), "%s", "Autoupdate");
+    snprintf(options.name[i++], sizeof(options.name[0]), "%s", "Language");
+    snprintf(options.name[i++], sizeof(options.name[0]), "%s", "Restore Session");
+    snprintf(options.name[i++], sizeof(options.name[0]), "%s", "Unzip Files");
+    snprintf(options.name[i++], sizeof(options.name[0]), "%s", "Click Sound");
+    snprintf(options.name[i++], sizeof(options.name[0]), "%s", "User Agent");
     options.length = i;
 
     GuiText titleTxt("Settings", 28, (GXColor)
@@ -1437,7 +1625,7 @@ static int MenuSettings()
     mainWindow->Append(&w);
     ResumeGui();
 
-    while(menu == MENU_NONE)
+    while(menu == MENU_NONE && !App_Exiting())
     {
         usleep(THREAD_SLEEP);
         ret = optionBrowser.GetClickedOption();
@@ -1464,9 +1652,7 @@ static int MenuSettings()
             break;
 
         case 4:
-            Settings.Autoupdate++;
-             if (Settings.Autoupdate >= NIGHTLY)
-                Settings.Autoupdate = 0;
+            Settings.Autoupdate = DISABLED;
             break;
 
         case 5:
@@ -1480,9 +1666,7 @@ static int MenuSettings()
             break;
 
         case 7:
-            Settings.ZipFile++;
-             if (Settings.ZipFile > ASK)
-                Settings.ZipFile = 0;
+            Settings.ZipFile = NEVER;
             break;
 
         case 8:
@@ -1506,27 +1690,27 @@ static int MenuSettings()
             snprintf (options.value[1], 256, "%s/", Settings.UserFolder);
             snprintf (options.value[9], 256, "%s", AgentName[Settings.UserAgent]);
 
-            if (Settings.ShowTooltip == 0) sprintf (options.value[2], "Hide");
-            else if (Settings.ShowTooltip == 1) sprintf (options.value[2], "Show");
-            if (Settings.ShowThumbs == 0) sprintf (options.value[3], "Hide");
-            else if (Settings.ShowThumbs == 1) sprintf (options.value[3], "Show");
+            if (Settings.ShowTooltip == 0) snprintf(options.value[2], sizeof(options.value[2]), "%s", "Hide");
+            else if (Settings.ShowTooltip == 1) snprintf(options.value[2], sizeof(options.value[2]), "%s", "Show");
+            if (Settings.ShowThumbs == 0) snprintf(options.value[3], sizeof(options.value[3]), "%s", "Hide");
+            else if (Settings.ShowThumbs == 1) snprintf(options.value[3], sizeof(options.value[3]), "%s", "Show");
 
-            if (Settings.Autoupdate == 0) sprintf (options.value[4], "Disabled");
-            else if (Settings.Autoupdate == 1) sprintf (options.value[4], "Stable");
-            else if (Settings.Autoupdate == 2) sprintf (options.value[4], "Nightly");
+            if (Settings.Autoupdate == 0) snprintf(options.value[4], sizeof(options.value[4]), "%s", "Disabled");
+            else if (Settings.Autoupdate == 1) snprintf(options.value[4], sizeof(options.value[4]), "%s", "Stable");
+            else if (Settings.Autoupdate == 2) snprintf(options.value[4], sizeof(options.value[4]), "%s", "Nightly");
 
-            if (Settings.Language == LANG_JAPANESE) sprintf (options.value[5], "Japanese");
-            else if (Settings.Language == LANG_ENGLISH) sprintf (options.value[5], "English");
-            else if (Settings.Language == LANG_GERMAN) sprintf (options.value[5], "German");
+            if (Settings.Language == LANG_JAPANESE) snprintf(options.value[5], sizeof(options.value[5]), "%s", "Japanese");
+            else if (Settings.Language == LANG_ENGLISH) snprintf(options.value[5], sizeof(options.value[5]), "%s", "English");
+            else if (Settings.Language == LANG_GERMAN) snprintf(options.value[5], sizeof(options.value[5]), "%s", "German");
 
-            if (Settings.Restore == 0) sprintf (options.value[6], "Start new");
-            else if (Settings.Restore == 1) sprintf (options.value[6], "Restore");
-            if (Settings.MuteSound == 0) sprintf (options.value[8], "On");
-            else if (Settings.MuteSound == 1) sprintf (options.value[8], "Off");
+            if (Settings.Restore == 0) snprintf(options.value[6], sizeof(options.value[6]), "%s", "Start new");
+            else if (Settings.Restore == 1) snprintf(options.value[6], sizeof(options.value[6]), "%s", "Restore");
+            if (Settings.MuteSound == 0) snprintf(options.value[8], sizeof(options.value[8]), "%s", "On");
+            else if (Settings.MuteSound == 1) snprintf(options.value[8], sizeof(options.value[8]), "%s", "Off");
 
-            if (Settings.ZipFile == 0) sprintf (options.value[7], "Never");
-            else if (Settings.ZipFile == 1) sprintf (options.value[7], "Always");
-            else if (Settings.ZipFile == 2) sprintf (options.value[7], "Ask each time");
+            if (Settings.ZipFile == 0) snprintf(options.value[7], sizeof(options.value[7]), "%s", "Never");
+            else if (Settings.ZipFile == 1) snprintf(options.value[7], sizeof(options.value[7]), "%s", "Always");
+            else if (Settings.ZipFile == 2) snprintf(options.value[7], sizeof(options.value[7]), "%s", "Ask each time");
 
             optionBrowser.TriggerUpdate();
         }
@@ -1541,15 +1725,15 @@ static int MenuSettings()
         }
     }
 
-    if(changed)
-        Settings.Save(0);
+    if(changed && !Settings.Save(0))
+        WindowPrompt("Settings not saved", "Check storage and preserved .new/.bak recovery files.", "OK", NULL);
 
     if(menu == MENU_HOME)
         w.SetEffect(EFFECT_SLIDE_BOTTOM | EFFECT_SLIDE_OUT, 50);
     else w.SetEffect(EFFECT_SLIDE_TOP | EFFECT_SLIDE_OUT, 50);
 
     prevMenu = MENU_SETTINGS;
-    while(w.GetEffect() > 0)
+    while(!App_Exiting() && w.GetEffect() > 0)
         usleep(THREAD_SLEEP);
 
     HaltGui();
@@ -1577,36 +1761,19 @@ static int MenuSplash()
     mainWindow->Append(&Init);
     ResumeGui();
 
-    char myIP[16];
     int conn = 0;
     int menu = Settings.GetStartPage(new_page);
 
-    s32 ip;
     Init.SetEffect(EFFECT_ROTATE, 100, 90);
 
-#ifndef DEBUG
-    while ((ip = net_init()) == -EAGAIN)
-    {
-        usleep(100 * 1000); // 100ms
-    }
-    if(ip < 0)
-    {
-        menu = MENU_EXIT;
-        conn = NET_ERR;
-    }
-    if (if_config(myIP, NULL, NULL, true) < 0)
-    {
-        menu = MENU_EXIT;
-        conn = IP_ERR;
-    }
-
-#else
-    usleep(2000*1000);
-#endif
+    InitNetwork();
+    for (int wait = 0; !networkinit && !App_Exiting() && wait < 550; ++wait)
+        usleep(20000);
+    if (!networkinit) { menu = MENU_HOME; conn = NET_ERR; }
     Init.StopEffect(EFFECT_ROTATE);
 
     Init.SetEffect(EFFECT_FADE, -50);
-    while(Init.GetEffect() > 0) usleep(THREAD_SLEEP);
+    while(!App_Exiting() && Init.GetEffect() > 0) usleep(THREAD_SLEEP);
     usleep(200*1000);
 
     HaltGui();
@@ -1614,7 +1781,7 @@ static int MenuSplash()
     ResumeGui();
 
     if (conn == NET_ERR)
-        WindowPrompt("Connection failure", "Please check network settings, exiting...", "Ok", NULL);
+        WindowPrompt("Network unavailable", "Menus remain available. Check Wii network settings before browsing.", "OK", NULL);
     if (conn == IP_ERR)
         WindowPrompt("Error reading IP address", "Application exiting. Please check connection settings", "Ok", NULL);
 
@@ -1634,9 +1801,9 @@ void ShowDownloads()
 
     int x, y;
 
-    while(1)
+    while(!App_Exiting())
     {
-        if (userInput[0].wpad->ir.valid)
+        if (userInput[0].wpad && userInput[0].wpad->ir.valid)
         {
             x = userInput[0].wpad->ir.x;
             y = userInput[0].wpad->ir.y;
@@ -1645,14 +1812,14 @@ void ShowDownloads()
                 break;
         }
 
-        if (userInput[0].wpad->btns_d & WPAD_BUTTON_B)
+        if (userInput[0].wpad && (userInput[0].wpad->btns_d & WPAD_BUTTON_B))
             break;
 
         usleep(100);
     }
 
     manager->SetEffect(EFFECT_SLIDE_TOP | EFFECT_SLIDE_OUT, 50);
-    while(manager->GetEffect() > 0)
+    while(!App_Exiting() && manager->GetEffect() > 0)
         usleep(100);
 
     HaltGui();
@@ -1746,7 +1913,7 @@ static int MenuHome()
     int choice = 0;
     prevMenu = MENU_HOME;
 
-    while(!choice)
+    while(!choice && !App_Exiting())
     {
         if (btnGo.GetState() != STATE_SELECTED)
         {
@@ -1762,10 +1929,13 @@ static int MenuHome()
                 App->btnWWW->GetState() == STATE_CLICKED)
         {
             URL.SetScroll(SCROLL_NONE);
+            InsertURL.ResetState();
+            App->btnWWW->ResetState();
             OnScreenKeyboard(mainWindow, new_page, MAXLEN);
             strcpy(prev_page,new_page);
             URL.SetText(new_page);
             URL.SetScroll(SCROLL_HORIZONTAL);
+            InsertURL.ResetState();
             App->btnWWW->ResetState();
         }
 
@@ -1794,10 +1964,10 @@ static int MenuHome()
         if (App->btnBack->GetState() == STATE_CLICKED)
         {
             App->btnBack->ResetState();
-            if (history->prec)
+            if (history && history->prec)
             {
                 history=history->prec;
-                strncpy(new_page,history->url.c_str(),512);
+                snprintf(new_page, sizeof(new_page), "%s", history->url.c_str());
                 strcpy(prev_page,new_page);
                 URL.SetText(new_page);
             }
@@ -1806,10 +1976,10 @@ static int MenuHome()
         if (App->btnForward->GetState() == STATE_CLICKED)
         {
             App->btnForward->ResetState();
-            if (history->prox)
+            if (history && history->prox)
             {
                 history=history->prox;
-                strncpy(new_page,history->url.c_str(),512);
+                snprintf(new_page, sizeof(new_page), "%s", history->url.c_str());
                 strcpy(prev_page,new_page);
                 URL.SetText(new_page);
             }
@@ -1822,7 +1992,7 @@ static int MenuHome()
         }
 
         else if(Right->Button->GetState() == STATE_CLICKED ||
-                userInput[0].wpad->btns_d & WPAD_BUTTON_PLUS)
+                (userInput[0].wpad && (userInput[0].wpad->btns_d & WPAD_BUTTON_PLUS)))
         {
             fadeAnim = EFFECT_SLIDE_OUT | EFFECT_SLIDE_LEFT;
             choice = MENU_TOPSITES;
@@ -1842,7 +2012,7 @@ static int MenuHome()
     btnExit.SetEffect(fadeAnim, -50);
     Splash->SetEffect(fadeAnim, -50);
     InsertURL.SetEffect(fadeAnim, -50);
-    while(InsertURL.GetEffect() > 0) usleep(THREAD_SLEEP);
+    while(!App_Exiting() && InsertURL.GetEffect() > 0) usleep(THREAD_SLEEP);
 
     HaltGui();
     mainWindow->Remove(Splash);
@@ -1855,7 +2025,7 @@ static int MenuHome()
     {
         App->SetEffect(EFFECT_SLIDE_OUT | EFFECT_SLIDE_BOTTOM, 50);
         Right->SetEffect(EFFECT_FADE, -50);
-        while(App->GetEffect() > 0) usleep(THREAD_SLEEP);
+        while(!App_Exiting() && App->GetEffect() > 0) usleep(THREAD_SLEEP);
 
         HaltGui();
         mainWindow->Remove(App);
@@ -1871,6 +2041,7 @@ static int MenuHome()
  ***************************************************************************/
 bool CancelDownload()
 {
+    GuiScopedLock lock;
     if (!actionButton)
         return false;
 
@@ -1879,12 +2050,12 @@ bool CancelDownload()
 
 char *omniBox()
 {
-    char *url = (char*) malloc (sizeof(new_page)+100);
     char *encode = url_encode(new_page);
-
-    sprintf(url, "http://www.google.com/search?hl=en&source=hp&biw=&bih=&q=%s&btnG=Google+Search&gbv=1", encode);
+    if (!encode) return NULL;
+    std::string search = "https://www.google.com/search?gbv=1&q=";
+    search += encode;
     free(encode);
-    return url;
+    return search.size() <= wbl::MaxUrl ? strdup(search.c_str()) : NULL;
 }
 
 static int MenuBrowse()
@@ -1896,7 +2067,8 @@ static int MenuBrowse()
     hfile.file = NULL;
 
     url = (char*) malloc (sizeof(new_page)+10);
-    bzero(url, sizeof(new_page)+10);
+    if (!url) return MENU_HOME;
+    memset(url, 0, sizeof(new_page)+10);
     bool searchWord = true;
 
     if (strncmp(new_page,"http",4))
@@ -1937,7 +2109,11 @@ static int MenuBrowse()
         0, 0, 0, 255
     });
 
-    actionButton = new GuiButton(btnOutline.GetWidth(), btnOutline.GetHeight());
+    GuiButton cancelButton(btnOutline.GetWidth(), btnOutline.GetHeight());
+    actionButton = &cancelButton;
+    struct ActionBinding {
+        ~ActionBinding() { GuiScopedLock lock; actionButton = NULL; }
+    } actionBinding;
     actionButton->SetAlignment(ALIGN_CENTRE, ALIGN_BOTTOM);
     actionButton->SetPosition(0, -25);
 
@@ -1950,12 +2126,15 @@ static int MenuBrowse()
 
     promptWindow.Append(&dialogBoxImg);
     promptWindow.Append(&title);
+    promptWindow.Append(actionButton);
 
     GuiWindow childWindow(screenwidth, screenheight);
     childWindow.SetAlignment(ALIGN_CENTRE, ALIGN_MIDDLE);
     childWindow.SetPosition(0,0);
 
 jump:
+    if (!url || App_Exiting()) { free(url); return MENU_HOME; }
+    cancelButton.ResetState();
     decode_html_entities_utf8(url, NULL);
     save_mem(url);
     promptWindow.SetEffect(EFFECT_SLIDE_TOP | EFFECT_SLIDE_IN, 50);
@@ -1975,35 +2154,22 @@ jump:
     if(!CheckConnection())
         InitNetwork();
 
-    while(!networkinit)
+    int networkWait = 0;
+    while(!networkinit && !App_Exiting() && networkWait++ < 11000)
     {
         staticTxt.SetText("Resuming connection...");
 
-        if(LWP_ThreadIsSuspended(networkthread))
-            InitNetwork();
         usleep(1000);
     }
 
     staticTxt.SetText("Loading...please wait");
     struct block HTML;
-    HTML = downloadfile(curl_handle, url, NULL);
+    std::string postBody;
+    const bool isPost = TakeNavigationPost(url, postBody);
+    HTML = networkinit && !App_Exiting() ? (isPost ? downloadpost(curl_handle, url, postBody.c_str()) : downloadfile(curl_handle, url, NULL)) : emptyblock;
+    const bool requestCancelled = CancelDownload();
 
-#ifndef DEBUG
-    FILE *pFile = fopen ("sd:/page.html", "rb");
-    if(pFile)
-    {
-        fseek (pFile, 0, SEEK_END);
-        int size = ftell(pFile);
-        rewind (pFile);
-
-        HTML.data = (char*) malloc (sizeof(char)*size);
-        fread (HTML.data, 1, size, pFile);
-
-        HTML.size = size;
-        strcpy(HTML.type, "text/html");
-        fclose(pFile);
-    }
-#endif
+    // Release browsing never substitutes an unrelated sd:/page.html file.
 
 #ifdef TIME
     do
@@ -2016,7 +2182,7 @@ jump:
 
     usleep(500*1000);
     promptWindow.SetEffect(EFFECT_SLIDE_TOP | EFFECT_SLIDE_OUT, 50);
-    while(promptWindow.GetEffect() > 0)
+    while(!App_Exiting() && promptWindow.GetEffect() > 0)
         usleep(THREAD_SLEEP);
 
     HaltGui();
@@ -2024,14 +2190,14 @@ jump:
     mainWindow->SetState(STATE_DEFAULT);
     ResumeGui();
 
-    delete(actionButton);
-    actionButton = NULL;
+    if (requestCancelled || App_Exiting()) { free(url); free(HTML.data); return MENU_HOME; }
 
     if(HTML.size == -1)
     {
         if(performDownload(&hfile, url, &HTML))
         {
-            AddDownload(curl_multi, url, &hfile);
+            if (!AddDownload(curl_multi, url, &hfile))
+                WindowPrompt("Download unavailable", "The queue is full or the destination is invalid.", "OK", NULL);
 #ifdef WIIFLOW
             toggleManager = true;
 #else
@@ -2043,17 +2209,20 @@ jump:
         return MENU_HOME;
     }
 
-    if (CURLE_OK == curl_easy_getinfo(curl_handle, CURLINFO_EFFECTIVE_URL, &nurl))
+    if (CURLE_OK == curl_easy_getinfo(curl_handle, CURLINFO_EFFECTIVE_URL, &nurl) && nurl && wbl::httpUrl(nurl))
     {
-        url = (char*) realloc (url,strlen(nurl)+1);
+        char *replacement = static_cast<char *>(realloc(url, strlen(nurl) + 1));
+        if (!replacement) { free(url); free(HTML.data); return MENU_HOME; }
+        url = replacement;
         strcpy(url, nurl);
     }
 
     if (!HTML.size)
     {
+        free(HTML.data);
         free(url);
 
-        if (!searchWord)
+        if (!searchWord || App_Exiting())
         {
             WindowPrompt("WiiBrowser", "Failed", "Ok", NULL);
             return MENU_HOME;
@@ -2080,7 +2249,7 @@ jump:
     string link;
     link = DisplayHTML(&HTML, mainWindow, &childWindow, url);
 
-    bzero(new_page, sizeof(new_page));
+    memset(new_page, 0, sizeof(new_page));
     free(HTML.data);
 
     HaltGui();
@@ -2091,10 +2260,14 @@ jump:
     if (link.length()>0)
     {
         link = parseUrl(link, url);
-        url = (char*) realloc (url,strlen(link.c_str())+1);
+        if (!wbl::httpUrl(link)) { free(url); return MENU_HOME; }
+        char *replacement = static_cast<char *>(realloc(url, link.size() + 1));
+        if (!replacement) { free(url); return MENU_HOME; }
+        url = replacement;
         strcpy(url,(char*)link.c_str());
         goto jump;
     }
+    free(url);
     return MENU_HOME;
 }
 
@@ -2170,7 +2343,7 @@ static int MenuTopSites()
 
         if(Settings.ShowThumbs && Settings.Thumbnails[i])
         {
-            Block[i].Thumb->SetImage(Settings.Thumbnails[i], vmode->fbWidth, vmode->viHeight);
+            Block[i].Thumb->SetImage(Settings.Thumbnails[i], vmode->fbWidth, vmode->efbHeight);
             Block[i].Block->SetIcon(Block[i].Thumb);
             Block[i].Block->SetLabelOver(Block[i].Label);
         }
@@ -2200,7 +2373,7 @@ static int MenuTopSites()
     ResumeGui();
 
     int i, choice = 0;
-    while(!choice)
+    while(!choice && !App_Exiting())
     {
         usleep(THREAD_SLEEP);
 
@@ -2227,13 +2400,14 @@ static int MenuTopSites()
 
             if((i = findEmpty()) >= 0)
             {
-                strcpy(Settings.TopSites[i],prev_page);
-                Block[i].Label->SetText(Settings.GetUrl(i));
+                if(wbl::copyString(Settings.TopSites[i], 512, prev_page))
+                    Block[i].Label->SetText(Settings.GetUrl(i));
             }
         }
 
         else if(Left->Button->GetState() == STATE_CLICKED ||
-                App->btnWWW->GetState() == STATE_CLICKED || userInput[0].wpad->btns_d & WPAD_BUTTON_MINUS)
+                App->btnWWW->GetState() == STATE_CLICKED ||
+                (userInput[0].wpad && (userInput[0].wpad->btns_d & WPAD_BUTTON_MINUS)))
         {
             App->btnWWW->ResetState();
             fadeAnim = EFFECT_SLIDE_OUT | EFFECT_SLIDE_RIGHT;
@@ -2241,7 +2415,7 @@ static int MenuTopSites()
         }
 
         else if(Right->Button->GetState() == STATE_CLICKED ||
-                userInput[0].wpad->btns_d & WPAD_BUTTON_PLUS)
+                (userInput[0].wpad && (userInput[0].wpad->btns_d & WPAD_BUTTON_PLUS)))
         {
             fadeAnim = EFFECT_SLIDE_OUT | EFFECT_SLIDE_LEFT;
             choice = MENU_FAVORITES;
@@ -2276,7 +2450,8 @@ static int MenuTopSites()
                     if (j == i)
                         continue;
 
-                    if(userInput[0].wpad->ir.valid && Block[i].Block->IsInside(userInput[0].wpad->ir.x, userInput[0].wpad->ir.y) &&
+                    if(userInput[0].wpad && userInput[0].wpad->ir.valid &&
+                            Block[i].Block->IsInside(userInput[0].wpad->ir.x, userInput[0].wpad->ir.y) &&
                             Block[j].Block->IsInside(userInput[0].wpad->ir.x, userInput[0].wpad->ir.y))
                     {
                         SwapPos(Block, i, j);
@@ -2292,12 +2467,12 @@ static int MenuTopSites()
     {
         for (i = 0; i < N; i++)
             Block[i].Remove->SetEffect(EFFECT_FADE, -50);
-        while(Block[N-1].Remove->GetEffect() > 0) usleep(THREAD_SLEEP);
+        while(!App_Exiting() && Block[N-1].Remove->GetEffect() > 0) usleep(THREAD_SLEEP);
     }
 
     for (i = 0; i < N; i++)
         Block[i].SetEffect(fadeAnim, 50);
-    while(Block[N-1].GetEffect() > 0) usleep(THREAD_SLEEP);
+    while(!App_Exiting() && Block[N-1].GetEffect() > 0) usleep(THREAD_SLEEP);
 
     HaltGui();
     for (i = 0; i < N; i++)
@@ -2308,7 +2483,7 @@ static int MenuTopSites()
     {
         App->SetEffect(EFFECT_SLIDE_OUT | EFFECT_SLIDE_BOTTOM, 50);
         Left->SetEffect(EFFECT_FADE, -50);
-        while(App->GetEffect() > 0) usleep(THREAD_SLEEP);
+        while(!App_Exiting() && App->GetEffect() > 0) usleep(THREAD_SLEEP);
 
         HaltGui();
         mainWindow->Remove(App);
@@ -2346,8 +2521,8 @@ struct page GetPage(int page)
             if(!elem)
                 break;
 
-            strcpy(temp.url, elem->url);
-            strcpy(temp.name, elem->name);
+            wbl::copyString(temp.url, sizeof(temp.url), elem->url);
+            wbl::copyString(temp.name, sizeof(temp.name), elem->name);
         }
         else
         {
@@ -2355,11 +2530,14 @@ struct page GetPage(int page)
             if(!item)
                 break;
 
-            strcpy(temp.url, item);
-            strcpy(temp.name, item);
+            wbl::copyString(temp.url, sizeof(temp.url), item);
+            wbl::copyString(temp.name, sizeof(temp.name), item);
         }
 
-        ret = (struct favorite*)realloc(ret, (i+1)*sizeof(struct favorite));
+        struct favorite *next = (struct favorite*)realloc(ret, (i+1)*sizeof(struct favorite));
+        if (!next)
+            break;
+        ret = next;
         ret[i++] = temp;
     }
 
@@ -2484,7 +2662,7 @@ static int MenuFavorites()
     mainWindow->Append(&btnNext);
     ResumeGui();
 
-    while(btnNext.GetEffect() > 0)
+    while(!App_Exiting() && btnNext.GetEffect() > 0)
         usleep(THREAD_SLEEP);
 
     Left->SetEffect(EFFECT_FADE, 50);
@@ -2495,18 +2673,18 @@ static int MenuFavorites()
     mainWindow->Remove(Right);
     ResumeGui();
 
-    while(!choice)
+    while(!choice && !App_Exiting())
     {
         usleep(THREAD_SLEEP);
 
         if(Left->Button->GetState() == STATE_CLICKED ||
-                userInput[0].wpad->btns_d & WPAD_BUTTON_MINUS)
+                (userInput[0].wpad && (userInput[0].wpad->btns_d & WPAD_BUTTON_MINUS)))
         {
             choice = MENU_HOME;
         }
 
         if(btnNext.GetState() == STATE_CLICKED ||
-                userInput[0].wpad->btns_d & WPAD_BUTTON_PLUS)
+                (userInput[0].wpad && (userInput[0].wpad->btns_d & WPAD_BUTTON_PLUS)))
         {
             currPage++;
 
@@ -2593,7 +2771,7 @@ static int MenuFavorites()
     bookTxt.SetEffect(EFFECT_FADE, -30);
     histTxt.SetEffect(EFFECT_FADE, -30);
 
-    while(Page.n_url && Block[Page.n_url-1].GetEffect() > 0)
+    while(!App_Exiting() && Page.n_url && Block[Page.n_url-1].GetEffect() > 0)
         usleep(THREAD_SLEEP);
 
     HaltGui();
@@ -2610,7 +2788,7 @@ static int MenuFavorites()
     if(choice != MENU_HOME)
     {
         Left->SetEffect(EFFECT_FADE, -50);
-        while(Left->GetEffect() > 0)
+        while(!App_Exiting() && Left->GetEffect() > 0)
             usleep(THREAD_SLEEP);
 
         HaltGui();
@@ -2627,27 +2805,20 @@ static int MenuFavorites()
  ***************************************************************************/
 void LoadSession()
 {
-    char cookies[256];
-    sprintf(cookies, "%s/appdata/cookie.csv", Settings.AppPath);
     history = LoadList();
 
     /* setup cookies engine */
-    curl_easy_setopt(curl_handle, CURLOPT_COOKIEFILE, cookies);
+    curl_easy_setopt(curl_handle, CURLOPT_COOKIEFILE, "");
     curl_easy_setopt(curl_handle, CURLOPT_COOKIESESSION, 1L);
 }
 
 void DeleteSession()
 {
-    char path[256];
+    FreeHistory(history);
     history = InitHistory();
 
-    sprintf(path, "%s/appdata/cookie.csv", Settings.AppPath);
-    remove(path);
-    sprintf(path, "%s/appdata/history.txt", Settings.AppPath);
-    remove(path);
-
     /* setup cookies engine */
-    curl_easy_setopt(curl_handle, CURLOPT_COOKIEFILE, path);
+    curl_easy_setopt(curl_handle, CURLOPT_COOKIEFILE, "");
 }
 
 /* lock callback */
@@ -2664,17 +2835,11 @@ void Unlock(CURL *handle, curl_lock_data data, void *useptr )
 
 void Init()
 {
-    if(curl_global_init(CURL_GLOBAL_ALL))
-        ExitRequested = 1;
-    LWP_MutexInit(&m_mutex, 0);
-
-    curl_share = curl_share_init();
-    curl_share_setopt(curl_share, CURLSHOPT_LOCKFUNC, Lock);
-    curl_share_setopt(curl_share, CURLSHOPT_UNLOCKFUNC, Unlock);
-    curl_share_setopt(curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE);
+    if(curl_global_init(CURL_GLOBAL_ALL)) { ExitAccepted = true; return; }
+    curlReady = true;
 
     curl_handle = curl_easy_init();
-    curl_easy_setopt(curl_handle, CURLOPT_SHARE, curl_share);
+    if (!curl_handle) { ExitAccepted = true; return; }
     memset(prev_page, 0, sizeof(prev_page));
 
     if (!Settings.Restore && Settings.CleanExit)
@@ -2683,6 +2848,7 @@ void Init()
         DeleteSession();
     }
     else LoadSession();
+    SessionInitialized = true;
 
 #ifdef MPLAYER
     if(!InitMPlayer())
@@ -2693,42 +2859,53 @@ void Init()
 #endif
 
     SetupGui();
-    remove("debug.txt");
+    if (!ExitAccepted && (!Settings.CanSave() || !Settings.CanSaveBookmarks()))
+        WindowPrompt("Settings recovery", "An invalid or interrupted save was preserved. Recovered state is read-only; see README before restoring files.", "OK", NULL);
 }
 
 void Cleanup()
 {
-    delete trigA;
-    delete bgImg;
+    CleanupToolbar();
 
-    delete SplashImage;
-    delete Splash;
-    delete mainWindow;
+    delete trigA; trigA = NULL;
+    delete bgImg; bgImg = NULL;
+    delete throbber; throbber = NULL;
 
-    delete Right;
-    delete Left;
-    delete App;
+    delete SplashImage; SplashImage = NULL;
+    delete Splash; Splash = NULL;
+    delete videoWindow; videoWindow = NULL;
+    delete mainWindow; mainWindow = NULL; guiWindow = NULL;
+
+    delete Right; Right = NULL;
+    delete Left; Left = NULL;
+    delete App; App = NULL;
 
     for (int i = 0; i < 4; i++)
     {
-        delete pointerData[i];
-        delete pointerGrabData[i];
+        delete pointerData[i]; pointerData[i] = NULL;
+        delete pointerGrabData[i]; pointerGrabData[i] = NULL;
+        pointer[i] = NULL;
     }
 
-    char cookies[30];
-    sprintf(cookies, "%s/appdata/cookie.csv", Settings.AppPath);
+    GuiTooltip::CleanupSharedImages();
 
     /* setup cookies engine */
 #ifndef WIIFLOW
-    curl_easy_setopt(curl_handle, CURLOPT_COOKIEJAR, cookies);
+    // No unchecked plaintext cookie-jar writes during teardown.
 #endif
-    curl_easy_cleanup(curl_handle);
+    if(curl_handle)
+    {
+        curl_easy_cleanup(curl_handle);
+        curl_handle = NULL;
+    }
 
-    curl_share_cleanup(curl_share);
-    curl_global_cleanup();
-
-    LWP_MutexDestroy(m_mutex);
-    mainWindow = NULL;
+    if(curl_share)
+    {
+        curl_share_cleanup(curl_share);
+        curl_share = NULL;
+    }
+    if (curlReady) curl_global_cleanup();
+    curlReady = false;
 }
 
 void MainMenu(int menu)
@@ -2737,12 +2914,13 @@ void MainMenu(int menu)
     // bool exitwindow = false;
 
     Init();
+    if (ExitAccepted) return;
 #ifndef WIIFLOW
     if(!Settings.CleanExit)
         WindowPrompt("Oops... this is embarrassing", "The app didn't close correctly, the previous session has been automatically restored", "OK", NULL);
 #endif
 
-    while(currentMenu != MENU_EXIT)
+    while(currentMenu != MENU_EXIT && !App_Exiting())
     {
         switch (currentMenu)
         {

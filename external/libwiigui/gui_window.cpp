@@ -42,10 +42,12 @@ void GuiWindow::Append(GuiElement* e)
 
 void GuiWindow::Insert(GuiElement* e, u32 index)
 {
-	if (e == NULL || index > (_elements.size() - 1))
+	if (e == NULL || index > _elements.size())
 		return;
 
 	Remove(e);
+	if (index > _elements.size())
+		index = _elements.size();
 	_elements.insert(_elements.begin()+index, e);
 	e->SetParent(this);
 }
@@ -146,14 +148,15 @@ void GuiWindow::ResetState()
 	}
 }
 
-void GuiWindow::SetState(int s)
+void GuiWindow::SetState(int s, int c)
 {
 	state = s;
+	stateChan = c;
 
 	u32 elemSize = _elements.size();
 	for (u32 i = 0; i < elemSize; ++i)
 	{
-		try { _elements.at(i)->SetState(s); }
+		try { _elements.at(i)->SetState(s, c); }
 		catch (const std::exception& e) { }
 	}
 }
@@ -237,8 +240,8 @@ void GuiWindow::ToggleFocus(GuiTrigger * t)
 		}
 	}
 	// change focus
-	else if(t->wpad->btns_d & (WPAD_BUTTON_1 | WPAD_BUTTON_B | WPAD_CLASSIC_BUTTON_B)
-		|| t->pad.btns_d & PAD_BUTTON_B)
+	else if((t->wpad && (t->wpad->btns_d & (WPAD_BUTTON_1 | WPAD_BUTTON_B | WPAD_CLASSIC_BUTTON_B)))
+		|| (t->pad.btns_d & PAD_BUTTON_B))
 	{
 		for (i = found; i < elemSize; ++i)
 		{

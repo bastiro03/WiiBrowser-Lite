@@ -14,10 +14,13 @@
 #include <wiiuse/wpad.h>
 #include <sys/dir.h>
 #include <malloc.h>
+#include <strings.h>
 
 #include "filebrowser.h"
 #include "main.h"
 #include "menu.h"
+#include "gui_lock.h"
+#include "safety.h"
 
 BROWSERINFO browser;
 BROWSERENTRY * browserList = NULL; // list of files/folders in browser
@@ -31,6 +34,7 @@ char fullpath[MAXPATHLEN];
  ***************************************************************************/
 void ResetBrowser()
 {
+    GuiScopedLock lock;
 	browser.numEntries = 0;
 	browser.selIndex = 0;
 	browser.pageIndex = 0;
@@ -43,7 +47,7 @@ void ResetBrowser()
 	}
 	// set aside space for 1 entry
 	browserList = (BROWSERENTRY *)malloc(sizeof(BROWSERENTRY));
-	memset(browserList, 0, sizeof(BROWSERENTRY));
+    if (browserList) memset(browserList, 0, sizeof(BROWSERENTRY));
 }
 
 /****************************************************************************
@@ -52,6 +56,7 @@ void ResetBrowser()
  ***************************************************************************/
 int UpdateDirName()
 {
+    if (!browserList || browser.selIndex < 0 || browser.selIndex >= browser.numEntries) return -1;
 	int size=0;
 	char * test;
 	char temp[1024];
@@ -75,7 +80,8 @@ int UpdateDirName()
 
 		/* remove last subdirectory name */
 		size = strlen(browser.dir) - size - 1;
-		browser.dir[size] = 0;
+        if (size < 1) size = 1;
+        browser.dir[size] = 0;
 
 		return 1;
 	}
@@ -83,12 +89,13 @@ int UpdateDirName()
 	else
 	{
 		/* test new directory namelength */
-		if ((strlen(browser.dir)+1+strlen(browserList[browser.selIndex].filename)) < MAXPATHLEN)
+        if ((strlen(rootdir)+strlen(browser.dir)+1+strlen(browserList[browser.selIndex].filename)) < MAXPATHLEN)
 		{
 			/* update current directory name */
 			if(strlen(browser.dir) > 1)
-                sprintf(browser.dir, "%s/%s",browser.dir, browserList[browser.selIndex].filename);
-            else sprintf(browser.dir, "/%s",browserList[browser.selIndex].filename);
+                snprintf(temp, sizeof(temp), "%s/%s",browser.dir, browserList[browser.selIndex].filename);
+            else snprintf(temp, sizeof(temp), "/%s",browserList[browser.selIndex].filename);
+            if (!wbl::copyString(browser.dir, sizeof(browser.dir), temp)) return -1;
 
 			return 1;
 		}
@@ -110,6 +117,8 @@ int UpdateDirName()
  ***************************************************************************/
 int FileSortCallback(const void *f1, const void *f2)
 {
+    if (f1 == f2 || !strcmp(static_cast<const BROWSERENTRY *>(f1)->filename,
+                            static_cast<const BROWSERENTRY *>(f2)->filename)) return 0;
 	/* Special case for implicit directories */
 	if(((BROWSERENTRY *)f1)->filename[0] == '.' || ((BROWSERENTRY *)f2)->filename[0] == '.')
 	{
@@ -123,7 +132,7 @@ int FileSortCallback(const void *f1, const void *f2)
 	if(((BROWSERENTRY *)f1)->isdir && !(((BROWSERENTRY *)f2)->isdir)) return -1;
 	if(!(((BROWSERENTRY *)f1)->isdir) && ((BROWSERENTRY *)f2)->isdir) return 1;
 
-	return stricmp(((BROWSERENTRY *)f1)->filename, ((BROWSERENTRY *)f2)->filename);
+	return strcasecmp(((BROWSERENTRY *)f1)->filename, ((BROWSERENTRY *)f2)->filename);
 }
 
 /***************************************************************************
@@ -132,15 +141,17 @@ int FileSortCallback(const void *f1, const void *f2)
 int
 ParseDirectory()
 {
+    GuiScopedLock lock;
 	DIR *dir = NULL;
 	char fulldir[MAXPATHLEN];
 	struct dirent *entry;
 
 	// reset browser
-	ResetBrowser();
+    ResetBrowser();
+    if (!browserList) return -1;
 
 	// open the directory
-	sprintf(fulldir, "%s%s", rootdir, browser.dir); // add currentDevice to path
+	snprintf(fulldir, sizeof(fulldir), "%s%s", rootdir, browser.dir); // add currentDevice to path
 	dir = opendir(fulldir);
 
 	// if we can't open the dir, try opening the root dir
@@ -157,8 +168,9 @@ ParseDirectory()
 	// index files/folders
 	int entryNum = 0;
 
-	while((entry = readdir(dir)))
-	{
+    while((entry = readdir(dir)))
+    {
+        if (entryNum >= 1024) break;
 		if(strcmp(entry->d_name,".") == 0)
 			continue;
 
@@ -166,9 +178,10 @@ ParseDirectory()
 
 		if(!newBrowserList) // failed to allocate required memory
 		{
+			closedir(dir);
 			ResetBrowser();
-			entryNum = -1;
-			break;
+			browser.numEntries = 0;
+			return -1;
 		}
 		else
 		{
@@ -197,8 +210,9 @@ ParseDirectory()
 	// close directory
 	closedir(dir);
 
-	// Sort the file list
-	qsort(browserList, entryNum, sizeof(BROWSERENTRY), FileSortCallback);
+	// Sort the file list (entryNum >= 0 here; alloc failure returns early)
+	if(entryNum > 0 && browserList)
+		qsort(browserList, (size_t)entryNum, sizeof(BROWSERENTRY), FileSortCallback);
 
 	browser.numEntries = entryNum;
 	return entryNum;
@@ -211,12 +225,11 @@ ParseDirectory()
  ***************************************************************************/
 int BrowserChangeFolder()
 {
-	if(!UpdateDirName())
+    GuiScopedLock lock;
+    if(UpdateDirName() <= 0)
 		return -1;
 
-	ParseDirectory();
-
-	return browser.numEntries;
+	return ParseDirectory();
 }
 
 /****************************************************************************
@@ -225,10 +238,11 @@ int BrowserChangeFolder()
  ***************************************************************************/
 int BrowseDevice(int dev)
 {
+    GuiScopedLock lock;
+    if (dev < SD || dev > USB) return -1;
 	sprintf(browser.dir, "/");
 	sprintf(rootdir, "%s:/", DeviceName[dev]);
-	ParseDirectory(); // Parse root directory
-	return browser.numEntries;
+	return ParseDirectory();
 }
 
 /****************************************************************************
@@ -237,8 +251,11 @@ int BrowseDevice(int dev)
  ***************************************************************************/
 int OpenDefaultFolder()
 {
+    GuiScopedLock lock;
+    if (!wbl::storagePath(Settings.UserFolder)) return -1;
+    snprintf(rootdir, sizeof(rootdir), "%s", !strncmp(Settings.UserFolder, "usb:/", 5) ? "usb:/" : "sd:/");
     char *path = strchr(Settings.UserFolder, '/');
-	sprintf(browser.dir, path);
+    if (!path || !wbl::copyString(browser.dir, sizeof(browser.dir), path)) return -1;
 	ParseDirectory(); // Parse default directory
 	return browser.numEntries;
 }

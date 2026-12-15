@@ -11,7 +11,7 @@
 #define _MAIN_H_
 
 #include "FreeTypeGX.h"
-#include "Settings.h"
+#include "settings.h"
 
 bool InitMPlayer();
 void LoadMPlayerFile(char *loadedFile);
@@ -20,8 +20,11 @@ void ExitApp();
 extern FreeTypeGX *fontSystem[];
 extern SSettings Settings;
 
-extern int ExitRequested;
-extern int ExitAccepted;
+extern volatile int ExitRequested;
+extern volatile int ExitAccepted;
+extern bool SessionInitialized;
+extern volatile u8 HWButton;
+inline bool App_Exiting() { return ExitRequested || ExitAccepted || HWButton; }
 
 extern "C" {
     extern int controlledbygui;

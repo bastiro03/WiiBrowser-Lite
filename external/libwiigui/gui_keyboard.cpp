@@ -20,22 +20,39 @@
 static char tmptxt[MAX_KEYBOARD_DISPLAY];
 bool GuiKeyboard::bInitUSBKeyboard = true;
 
+static FreeTypeGX* GetKeyboardFont()
+{
+    if (fontSystem[20] && fontSystem[20]->isValid())
+        return fontSystem[20];
+    // Fallback: find any valid font size
+    for (int i = 0; i <= MAX_FONT_SIZE; ++i)
+    {
+        if (fontSystem[i] && fontSystem[i]->isValid())
+            return fontSystem[i];
+    }
+    return nullptr;
+}
+
 int CalcMaxLine(char * t)
 {
+    if (!t) return 0;
+    FreeTypeGX* kf = GetKeyboardFont();
+    if (!kf) return 0;
     int len = strlen(t);
     wchar_t *wt = charToWideChar(t);
+    if (!wt) return 0;
     int w, startPos = 0;
 
     for(int i = 0; i < len; i++)
     {
-        w = fontSystem[20]->getWidth(&wt[i]);
+        w = kf->getWidth(&wt[i]);
         if(w < MAX_KEYBOARD_DISPLAY)
             break;
 
         startPos++;
     }
 
-    delete wt;
+    delete[] wt;
     return startPos;
 }
 
@@ -48,7 +65,7 @@ char * GuiKeyboard::GetDisplayText(char * t)
     int n = 0;
     int startPos = CalcMaxLine(t);
 
-    for(int i = startPos; i < len; ++i)
+    for(int i = startPos; i < len && n < MAX_KEYBOARD_DISPLAY - 1; ++i)
     {
         tmptxt[n] = t[i];
         ++n;
@@ -67,9 +84,9 @@ char * GuiKeyboard::GetDisplayText(char * t)
 GuiKeyboard::GuiKeyboard(char * t, u32 max, int autofill)
 {
     if(bInitUSBKeyboard) {
-		bInitUSBKeyboard = false;
-        KEYBOARD_Init(0);
+        if (KEYBOARD_Init(0) == 0) bInitUSBKeyboard = false;
     }
+    if (!bInitUSBKeyboard) KEYBOARD_FlushEvents();
 	memset(&keyboardEvent, 0, sizeof(keyboardEvent));
 	DeleteDelay = 0;
 	BackDelay = 0;
@@ -91,9 +108,9 @@ GuiKeyboard::GuiKeyboard(char * t, u32 max, int autofill)
 	alignmentHor = ALIGN_CENTRE;
 	alignmentVert = ALIGN_MIDDLE;
 
-	strncpy(kbtextstr, t, max);
-	kbtextstr[max] = 0;
-	kbtextmaxlen = max;
+    const size_t capacity = max < sizeof(kbtextstr) ? max : sizeof(kbtextstr);
+    kbtextmaxlen = capacity ? capacity - 1 : 0;
+    snprintf(kbtextstr, sizeof(kbtextstr), "%.*s", static_cast<int>(kbtextmaxlen), t ? t : "");
 	autocomplete = autofill;
 	memset(autocmpltstr, 0, sizeof(autocmpltstr));
 
@@ -166,6 +183,9 @@ GuiKeyboard::GuiKeyboard(char * t, u32 max, int autofill)
 	kbText->SetLinesToDraw(1);
 	// this->Append(kbText);
 
+	keySoundOver = new GuiSound(button_over_pcm, button_over_pcm_size, SOUND_PCM);
+	keySoundClick = new GuiSound(button_click_pcm, button_click_pcm_size, SOUND_PCM);
+
     trigHeldA = new GuiTrigger;
 	trigHeldA->SetHeldTrigger(-1, WPAD_BUTTON_A | WPAD_CLASSIC_BUTTON_A, PAD_BUTTON_A);
     trigLeft = new GuiTrigger;
@@ -207,9 +227,6 @@ GuiKeyboard::GuiKeyboard(char * t, u32 max, int autofill)
 	keyMediumOver = new GuiImageData(keyboard_mediumkey_over_png);
 	keyLarge = new GuiImageData(keyboard_largekey_png);
 	keyLargeOver = new GuiImageData(keyboard_largekey_over_png);
-
-	keySoundOver = new GuiSound(button_over_pcm, button_over_pcm_size, SOUND_PCM);
-	keySoundClick = new GuiSound(button_click_pcm, button_click_pcm_size, SOUND_PCM);
 
 	trigA = new GuiTrigger;
 	trigA->SetSimpleTrigger(-1, WPAD_BUTTON_A | WPAD_CLASSIC_BUTTON_A, PAD_BUTTON_A);
@@ -331,7 +348,12 @@ GuiKeyboard::GuiKeyboard(char * t, u32 max, int autofill)
  */
 GuiKeyboard::~GuiKeyboard()
 {
+    if (!bInitUSBKeyboard) {
+        KEYBOARD_Deinit();
+        bInitUSBKeyboard = true;
+    }
 	delete kbText;
+	delete autoCompleteText;
 	delete TextPointerBtn;
 	delete GoRight;
     delete GoLeft;
@@ -388,14 +410,15 @@ GuiKeyboard::~GuiKeyboard()
 
 void GuiKeyboard::AddChar(int pos, char Char)
 {
-    if(pos < 0)
+    if(pos < 0 || static_cast<size_t>(pos) > strlen(kbtextstr) || strlen(kbtextstr) >= kbtextmaxlen)
         return;
 
     std::string temp(kbtextstr);
     temp.insert(pos, 1, Char);
-    strcpy(kbtextstr, temp.c_str());
+    snprintf(kbtextstr, sizeof(kbtextstr), "%s", temp.c_str());
 
-    int Width = fontSystem[20]->getCharWidth(Char, 0);
+    FreeTypeGX* kf = GetKeyboardFont();
+    int Width = kf ? kf->getCharWidth(Char, 0) : 0;
     autoCompleteText->SetPosition(autoCompleteText->GetXPosition() + Width, 10);
 
     MoveText(1);
@@ -408,7 +431,8 @@ void GuiKeyboard::RemoveChar(int pos)
 
     std::string temp(kbtextstr);
 
-    int Width = fontSystem[20]->getCharWidth(temp.at(pos), 0);
+    FreeTypeGX* kf = GetKeyboardFont();
+    int Width = kf ? kf->getCharWidth(temp.at(pos), 0) : 0;
     autoCompleteText->SetPosition(autoCompleteText->GetXPosition() - Width, 10);
 
     temp.erase(pos, 1);
@@ -426,9 +450,17 @@ void GuiKeyboard::MoveText(int n)
     kbText->SetText(GetDisplayText(kbtextstr));
     TextPointerBtn->UpdateWidth();
 
-    wchar_t *wstr = charToWideChar(kbtextstr);
-    int strlength = fontSystem[20]->getWidth(wstr);
-    delete(wstr);
+    FreeTypeGX* kf = GetKeyboardFont();
+    int strlength = 0;
+    if (kf)
+    {
+        wchar_t *wstr = charToWideChar(kbtextstr);
+        if (wstr)
+        {
+            strlength = kf->getWidth(wstr);
+            delete[] wstr;
+        }
+    }
 
     if(strlength > MAX_KEYBOARD_DISPLAY)
         TextPointerBtn->SetLetterPosition(TextPointerBtn->GetCurrentLetter());
@@ -490,7 +522,7 @@ void GuiKeyboard::Update(GuiTrigger * t)
 	}
 
 	wchar_t charCode = 0;
-	u8 keyCode = 0;
+	u16 keyCode = 0;
 	bool update = false;
 
 	++DeleteDelay;
@@ -498,7 +530,7 @@ void GuiKeyboard::Update(GuiTrigger * t)
 
     if(t->chan == 0) {
         // Update only once every frame (50-60 times per second)
-		bool bKeyChangeEvent = (KEYBOARD_GetEvent(&keyboardEvent) == 1);
+        bool bKeyChangeEvent = !bInitUSBKeyboard && (KEYBOARD_GetEvent(&keyboardEvent) == 1);
 		if(bKeyChangeEvent) {
 			if(keyboardEvent.type == KEYBOARD_PRESSED) {
 				keyHeldDelay.reset();
@@ -576,7 +608,8 @@ void GuiKeyboard::Update(GuiTrigger * t)
 	{
 		caps ^= 1;
 		keyCaps->SetState(STATE_SELECTED, t->chan);
-		USBKeyboard_SetLed(USBKEYBOARD_LEDCAPS, caps);
+		if (!bInitUSBKeyboard)
+			USBKeyboard_SetLed(USBKEYBOARD_LEDCAPS, caps);
 		update = true;
 	}
 

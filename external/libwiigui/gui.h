@@ -43,7 +43,7 @@
 
 #include <wiiuse/wpad.h>
 #include <wiikeyboard/keyboard.h>
-#include <utils/timer.h>
+#include "utils/timer.h"
 
 #include "FreeTypeGX.h"
 #include "video.h"
@@ -287,7 +287,7 @@ class GuiElement : public sigslot::has_slots<>
 		//!Constructor
 		GuiElement();
 		//!Destructor
-		~GuiElement();
+		virtual ~GuiElement();
 		//!Set the element's parent
 		//!\param e Pointer to parent element
 		void SetParent(GuiElement * e);
@@ -582,7 +582,8 @@ class GuiWindow : public GuiElement
 		void ResetState();
 		//!Sets the window's state
 		//!\param s State
-		void SetState(int s);
+		//!\param c Controller channel (0-3, -1 = none)
+		void SetState(int s, int c = -1);
 		//!Gets the index of the GuiElement inside the window that is currently selected
 		//!\return index of selected GuiElement
 		int GetSelected();
@@ -655,7 +656,7 @@ class GuiImageData
 		//!\return texture format
 		u8 GetFormat();
 	protected:
-		void LoadPNG(const u8 *i); //!< Load a PNG
+		void LoadPNG(const u8 *i, size_t length); //!< Length is mandatory for PNG input.
 		void LoadBMP(const u8 *i, int s); //!< Load a BMP
 		void LoadJPEG(const u8 *i, int s); //!< Load a JPEG
 		void LoadGIF(const u8 *i, int s); //!< Load a GIF
@@ -838,7 +839,7 @@ class GuiText : public GuiElement, public Document
 		GXColor color; //!< Font color
 		FreeTypeGX *font; //!< Font type
 		wchar_t* text; //!< Translated Unicode text value
-		wchar_t *textDyn[MAX_LINES]; //!< Text value, if max width, scrolling, or wrapping enabled
+		wchar_t *textDyn[MAX_LINES] = {}; //!< Owned dynamic line buffers
 		int textDynNum; //!< Number of text lines
 		char * origText; //!< Original text data (English)
 		int size; //!< Font size
@@ -880,6 +881,8 @@ class GuiTooltip : public GuiElement
 		void DrawTooltip();
 		//!Resets the text for all contained elements
 		void ResetText();
+		//!Frees shared static tooltip images during application teardown
+		static void CleanupSharedImages();
 		time_t time1, time2; //!< Tooltip times
 		time_t time3, time4; //!< Tooltip timeouts
 
@@ -1003,7 +1006,7 @@ typedef struct _keytype {
 	char ch, chShift;
 } Key;
 
-#include "textoperations/TextPointer.h"
+#include "text/TextPointer.h"
 
 //!On-screen keyboard
 class GuiKeyboard : public GuiWindow

@@ -21,16 +21,63 @@
  */
 
 #include "FreeTypeGX.h"
+#include "gui_lock.h"
+#include "safety.h"
 #include "filelist.h"
+#include <ogc/system.h>
+#include <stdio.h>
+#include <stdarg.h>
 
 #define ft_malloc(x) malloc(x)
 #define ft_free(x) free(x)
 #define ft_memalign(x,y) memalign(x,y)
 
+// Global font load failure state for non-blocking error screen (see menu.cpp)
+bool g_fontLoadFailed = false;
+static char g_fontErrorMsg[256] = {0};
+
+static void LogFontError(const char *fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    // Dolphin OSReport via SYS_Report (visible in Dolphin logs with OSReport uart)
+    SYS_Report("WiiBrowser-Lite Font: %s\n", buf);
+    // Console / stdout
+    printf("WiiBrowser-Lite Font: %s\n", buf);
+
+    // File logging for HW (sd:/wiibrowser.log) — best effort, ignore if FAT not ready
+    FILE *f = fopen("sd:/wiibrowser.log", "a");
+    if(!f) f = fopen("wiibrowser.log", "a");
+    if(f)
+    {
+        fprintf(f, "Font: %s\n", buf);
+        fclose(f);
+    }
+    // Remember first error for error screen
+    if(!g_fontLoadFailed || g_fontErrorMsg[0]==0)
+    {
+        snprintf(g_fontErrorMsg, sizeof(g_fontErrorMsg), "%s", buf);
+    }
+}
+
+extern "C" bool IsFontLoadFailed() { return g_fontLoadFailed; }
+extern "C" const char* GetFontErrorMsg() { return g_fontErrorMsg; }
+
 FreeTypeGX *fontSystem[MAX_FONT_SIZE+1];
+static size_t glyphTextureBytes = 0;
 
 static FT_Byte * MainFont = (FT_Byte *) font_regular_ttf;
 static u32 MainFontSize = font_regular_ttf_size;
+
+// Fallback fonts (bundled, used if regular fails)
+static FT_Byte * FallbackBoldFont = (FT_Byte *) font_bold_ttf;
+static u32 FallbackBoldSize = font_bold_ttf_size;
+static FT_Byte * FallbackItalicFont = (FT_Byte *) font_italic_ttf;
+static u32 FallbackItalicSize = font_italic_ttf_size;
 
 void InitFreeType()
 {
@@ -40,6 +87,7 @@ void InitFreeType()
 
 void ClearFontData()
 {
+    GuiScopedLock lock;
     for(int i=0; i<=MAX_FONT_SIZE; i++)
     {
         if(fontSystem[i])
@@ -60,60 +108,159 @@ void ClearFontData()
 
 wchar_t* charToWideChar(const char* strChar)
 {
-    wchar_t *strWChar = new (std::nothrow) wchar_t[strlen(strChar) + 1];
-    if(!strWChar)
-        return NULL;
-
-    int bt = mbstowcs(strWChar, strChar, strlen(strChar));
-    if (bt > 0)
-    {
-        strWChar[bt] = (wchar_t)'\0';
-        return strWChar;
+    if (!strChar) strChar = "";
+    const size_t length = strnlen(strChar, wbl::MaxDocument);
+    if (length == wbl::MaxDocument) return NULL;
+    wchar_t *wide = new (std::nothrow) wchar_t[length + 1];
+    if (!wide) return NULL;
+    size_t input = 0, output = 0;
+    const unsigned char *bytes = reinterpret_cast<const unsigned char *>(strChar);
+    while (input < length) {
+        unsigned value = bytes[input];
+        size_t count = value < 0x80 ? 1 : value >= 0xc2 && value <= 0xdf ? 2 :
+                       value >= 0xe0 && value <= 0xef ? 3 : value >= 0xf0 && value <= 0xf4 ? 4 : 0;
+        bool valid = count && count <= length - input;
+        if (valid && count > 1) {
+            value &= (1u << (7 - count)) - 1;
+            for (size_t i = 1; i < count; ++i) {
+                if ((bytes[input + i] & 0xc0) != 0x80) { valid = false; break; }
+                value = (value << 6) | (bytes[input + i] & 0x3f);
+            }
+            const unsigned minimum[] = {0, 0, 0x80, 0x800, 0x10000};
+            if (value < minimum[count] || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) valid = false;
+        }
+        wide[output++] = static_cast<wchar_t>(valid ? value : 0xfffd);
+        input += valid ? count : 1;
     }
-
-    wchar_t *tempDest = strWChar;
-    while((*tempDest++ = *strChar++));
-
-    return strWChar;
+    wide[output] = 0;
+    return wide;
 }
 
 char* wideCharToChar(const wchar_t* strWChar, int len)
 {
-    int size = (len > 0) ? len : wcslen(strWChar) + 1;
-    char *strChar = new (std::nothrow) char[size];
-    if(!strChar)
-        return NULL;
-
-    int bt = wcstombs(strChar, strWChar, wcslen(strWChar));
-    if (bt > 0)
-    {
-        strChar[bt] = (char)'\0';
-        return strChar;
+    if (!strWChar) return NULL;
+    const size_t count = wcslen(strWChar);
+    if (count > wbl::MaxDocument / 4) return NULL;
+    const size_t capacity = len > 0 ? static_cast<size_t>(len) : count * 4 + 1;
+    char *bytes = new (std::nothrow) char[capacity];
+    if (!bytes) return NULL;
+    size_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        unsigned value = static_cast<unsigned>(strWChar[i]);
+        if (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) value = 0xfffd;
+        const size_t n = value < 0x80 ? 1 : value < 0x800 ? 2 : value < 0x10000 ? 3 : 4;
+        if (n >= capacity - used) break;
+        if (n == 1) bytes[used++] = static_cast<char>(value);
+        else {
+            bytes[used++] = static_cast<char>((n == 2 ? 0xc0 : n == 3 ? 0xe0 : 0xf0) | (value >> (6 * (n - 1))));
+            for (size_t j = n - 1; j > 0; --j) bytes[used++] = static_cast<char>(0x80 | ((value >> (6 * (j - 1))) & 0x3f));
+        }
     }
-
-    char *tempDest = strChar;
-    while((*tempDest++ = *strWChar++));
-
-    return strChar;
+    bytes[used] = 0;
+    return bytes;
 }
 
 /**
  * Default constructor for the FreeTypeGX class for WiiXplorer.
+ * Falls back to font_bold / font_italic if font_regular fails, logs via OSReport + sd:/wiibrowser.log,
+ * and sets g_fontLoadFailed for non-blocking error overlay in menu.cpp.
  */
 FreeTypeGX::FreeTypeGX(FT_UInt pixelSize, const uint8_t* fontBuffer, FT_Long bufferSize)
+    : ftLibrary(nullptr), ftFace(nullptr), ftSlot(nullptr), ftPointSize(pixelSize),
+      ftKerningEnabled(false), ftValid(false), vertexIndex(GX_VTXFMT1), compatibilityMode(0)
 {
-    FT_Init_FreeType(&ftLibrary);
+    GuiScopedLock lock;
+    FT_Error err = FT_Init_FreeType(&ftLibrary);
+    if(err)
+    {
+        LogFontError("FT_Init_FreeType failed: 0x%x size=%u", (unsigned)err, pixelSize);
+        g_fontLoadFailed = true;
+        ftLibrary = nullptr;
+        ftFace = nullptr;
+        ftSlot = nullptr;
+        ftValid = false;
+        return;
+    }
+
+    // Try primary buffer first, then fallbacks
+    struct Candidate { FT_Byte* data; u32 size; const char* name; };
+    Candidate candidates[4];
+    int candCount = 0;
 
     if(fontBuffer && bufferSize > 0)
-        FT_New_Memory_Face(ftLibrary, (FT_Byte *)fontBuffer, bufferSize, 0, &ftFace);
-    else FT_New_Memory_Face(ftLibrary, MainFont, MainFontSize, 0, &ftFace);
+    {
+        candidates[candCount++] = {(FT_Byte*)fontBuffer, (u32)bufferSize, "custom"};
+    }
+    else
+    {
+        candidates[candCount++] = {MainFont, MainFontSize, "font_regular"};
+        candidates[candCount++] = {FallbackBoldFont, FallbackBoldSize, "font_bold"};
+        candidates[candCount++] = {FallbackItalicFont, FallbackItalicSize, "font_italic"};
+    }
 
+    for(int i=0;i<candCount;i++)
+    {
+        FT_Byte* data = candidates[i].data;
+        u32 size = candidates[i].size;
+        const char* name = candidates[i].name;
+
+        if(!data || size==0)
+        {
+            LogFontError("FT_New_Memory_Face skip %s: null data or size 0", name);
+            continue;
+        }
+        // Basic TTF sanity: '00 01 00 00' or 'OTTO' or 'true' header
+        if(size < 12)
+        {
+            LogFontError("FT_New_Memory_Face skip %s: size %u too small", name, size);
+            continue;
+        }
+        err = FT_New_Memory_Face(ftLibrary, data, size, 0, &ftFace);
+        if(!err && ftFace)
+        {
+            if(i>0)
+            {
+                LogFontError("Fell back to %s (size %u) for pixelSize %u (primary failed)", name, size, pixelSize);
+                // Non-blocking: remember fallback used but do not block UI
+                // Keep g_fontLoadFailed true so overlay can inform user
+                if(strcmp(name,"font_regular")!=0)
+                    g_fontLoadFailed = true;
+            }
+            break;
+        }
+        else
+        {
+            LogFontError("FT_New_Memory_Face failed for %s size %u: err 0x%x", name, size, (unsigned)err);
+            ftFace = nullptr;
+            // Try next fallback
+            if(i < candCount-1)
+                continue;
+        }
+    }
+
+    if(err || !ftFace)
+    {
+        LogFontError("All font candidates failed for pixelSize %u (last err 0x%x)", pixelSize, (unsigned)err);
+        g_fontLoadFailed = true;
+        ftFace = nullptr;
+        ftSlot = nullptr;
+        ftValid = false;
+        return;
+    }
+
+    ftValid = true;
     ftSlot = ftFace->glyph;
     setVertexFormat(GX_VTXFMT1);
     setCompatibilityMode(FTGX_COMPATIBILITY_DEFAULT_TEVOP_GX_PASSCLR | FTGX_COMPATIBILITY_DEFAULT_VTXDESC_GX_NONE);
-    ftPointSize = pixelSize;
     ftKerningEnabled = FT_HAS_KERNING(ftFace);
-    ChangeFontSize(pixelSize);
+    FT_Error szErr = FT_Set_Pixel_Sizes(ftFace, 0, pixelSize);
+    if(szErr)
+    {
+        LogFontError("FT_Set_Pixel_Sizes failed for %u: 0x%x, trying fallback size", pixelSize, (unsigned)szErr);
+        // Keep valid but mark failed; ChangeFontSize will handle
+        g_fontLoadFailed = true;
+    }
+    ftPointSize = pixelSize;
 }
 
 /**
@@ -121,9 +268,16 @@ FreeTypeGX::FreeTypeGX(FT_UInt pixelSize, const uint8_t* fontBuffer, FT_Long buf
  */
 FreeTypeGX::~FreeTypeGX()
 {
+    GuiScopedLock lock;
     unloadFont();
-    FT_Done_Face(ftFace);
-    FT_Done_FreeType(ftLibrary);
+    if(ftFace)
+        FT_Done_Face(ftFace);
+    if(ftLibrary)
+        FT_Done_FreeType(ftLibrary);
+    ftFace = nullptr;
+    ftSlot = nullptr;
+    ftLibrary = nullptr;
+    ftValid = false;
 }
 
 /**
@@ -216,13 +370,17 @@ void FreeTypeGX::setDefaultMode()
  */
 void FreeTypeGX::unloadFont()
 {
+    GuiScopedLock lock;
     if(this->fontData.size() == 0)
         return;
 
     std::map<wchar_t, ftgxCharData>::iterator itr;
 
     for(itr = fontData.begin(); itr != fontData.end(); itr++)
-        free(itr->second.glyphDataTexture);
+        if (itr->second.glyphDataTexture) {
+            glyphTextureBytes -= static_cast<size_t>(itr->second.textureWidth) * itr->second.textureHeight * 4;
+            free(itr->second.glyphDataTexture);
+        }
 
     this->fontData.clear();
 }
@@ -232,7 +390,14 @@ void FreeTypeGX::unloadFont()
 */
 void FreeTypeGX::ChangeFontSize(FT_UInt pixelSize)
 {
-    FT_Set_Pixel_Sizes(ftFace, 0, pixelSize);
+    GuiScopedLock lock;
+    if(!ftValid || !ftFace)
+        return;
+    FT_Error err = FT_Set_Pixel_Sizes(ftFace, 0, pixelSize);
+    if(err)
+        return;
+    if (ftPointSize != pixelSize) unloadFont();
+    ftPointSize = pixelSize;
 }
 
 /**
@@ -246,6 +411,11 @@ void FreeTypeGX::ChangeFontSize(FT_UInt pixelSize)
  */
 ftgxCharData *FreeTypeGX::cacheGlyphData(wchar_t charCode)
 {
+    GuiScopedLock lock;
+    if (fontData.size() >= 512) return NULL;
+    if(!ftValid || !ftFace || !ftSlot)
+        return NULL;
+
     FT_UInt gIndex;
     uint16_t textureWidth = 0, textureHeight = 0;
 
@@ -262,8 +432,8 @@ ftgxCharData *FreeTypeGX::cacheGlyphData(wchar_t charCode)
             fontData[charCode] = (ftgxCharData)
             {
                 (int16_t)ftSlot->bitmap_left,
-                (int16_t)(ftSlot->advance.x >> 6),
-                (int16_t)gIndex,
+                (uint16_t)(ftSlot->advance.x >> 6),
+                (uint16_t)gIndex,
                 textureWidth,
                 textureHeight,
                 (int16_t)ftSlot->bitmap_top,
@@ -287,6 +457,8 @@ ftgxCharData *FreeTypeGX::cacheGlyphData(wchar_t charCode)
  */
 uint16_t FreeTypeGX::cacheGlyphDataComplete()
 {
+    if(!ftValid || !ftFace)
+        return 0;
     uint32_t i = 0;
     FT_UInt gIndex;
     FT_ULong charCode = FT_Get_First_Char( ftFace, &gIndex );
@@ -314,6 +486,7 @@ uint16_t FreeTypeGX::cacheGlyphDataComplete()
 void FreeTypeGX::loadGlyphData(FT_Bitmap *bmp, ftgxCharData *charData)
 {
     int length = charData->textureWidth * charData->textureHeight * 4;
+    if (length <= 0 || !bmp || !bmp->buffer || static_cast<size_t>(length) > 2 * 1024 * 1024 - glyphTextureBytes) return;
 
     uint8_t * glyphData = (uint8_t *) memalign(32, length);
     if(!glyphData)
@@ -321,24 +494,28 @@ void FreeTypeGX::loadGlyphData(FT_Bitmap *bmp, ftgxCharData *charData)
 
     memset(glyphData, 0x00, length);
 
-    uint8_t *src = (uint8_t *)bmp->buffer;
+    const int pitch = bmp->pitch >= 0 ? bmp->pitch : -bmp->pitch;
     uint32_t offset;
 
-    for (int imagePosY = 0; imagePosY < bmp->rows; ++imagePosY)
+    for (unsigned int imagePosY = 0; imagePosY < bmp->rows; ++imagePosY)
     {
-        for (int imagePosX = 0; imagePosX < bmp->width; ++imagePosX)
+        const uint8_t *row = bmp->pitch >= 0
+            ? (const uint8_t *)bmp->buffer + imagePosY * (unsigned int)pitch
+            : (const uint8_t *)bmp->buffer + (bmp->rows - 1 - imagePosY) * (unsigned int)pitch;
+        for (unsigned int imagePosX = 0; imagePosX < bmp->width; ++imagePosX)
         {
+            const uint8_t pixel = row[imagePosX];
             offset = ((((imagePosY >> 2) * (charData->textureWidth >> 2) + (imagePosX >> 2)) << 5) + ((imagePosY & 3) << 2) + (imagePosX & 3)) << 1;
-            glyphData[offset] = *src;
-            glyphData[offset+1] = *src;
-            glyphData[offset+32] = *src;
-            glyphData[offset+33] = *src;
-            ++src;
+            glyphData[offset] = pixel;
+            glyphData[offset+1] = pixel;
+            glyphData[offset+32] = pixel;
+            glyphData[offset+33] = pixel;
         }
     }
     DCFlushRange(glyphData, length);
 
     charData->glyphDataTexture = (uint32_t *) glyphData;
+    glyphTextureBytes += length;
 }
 
 /**
@@ -412,7 +589,7 @@ int16_t FreeTypeGX::getStyleOffsetHeight(ftgxDataOffset *offset, uint16_t format
  */
 uint16_t FreeTypeGX::drawText(int16_t x, int16_t y, const wchar_t *text, GXColor color, uint16_t textStyle, uint16_t textWidth, uint16_t widthLimit)
 {
-    if(!text)
+    if(!text || !ftValid || !ftFace)
         return 0;
 
     uint16_t fullTextWidth = textWidth > 0 ? textWidth : getWidth(text);
@@ -457,12 +634,17 @@ uint16_t FreeTypeGX::drawText(int16_t x, int16_t y, const wchar_t *text, GXColor
         {
             if (ftKerningEnabled && i)
             {
-                FT_Get_Kerning(ftFace, fontData[text[i - 1]].glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
-                x_pos += pairDelta.x >> 6;
+                std::map<wchar_t, ftgxCharData>::const_iterator prevItr = fontData.find(text[i - 1]);
+                if (prevItr != fontData.end()) {
+                    FT_Get_Kerning(ftFace, prevItr->second.glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
+                    x_pos += pairDelta.x >> 6;
+                }
             }
 
-            GX_InitTexObj(&glyphTexture, glyphData->glyphDataTexture, glyphData->textureWidth, glyphData->textureHeight, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
-            copyTextureToFramebuffer(&glyphTexture, glyphData->textureWidth, glyphData->textureHeight, x_pos + glyphData->renderOffsetX + x_offset, y - glyphData->renderOffsetY + y_offset, 0, color);
+            if (glyphData->glyphDataTexture) {
+                GX_InitTexObj(&glyphTexture, glyphData->glyphDataTexture, glyphData->textureWidth, glyphData->textureHeight, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+                copyTextureToFramebuffer(&glyphTexture, glyphData->textureWidth, glyphData->textureHeight, x_pos + glyphData->renderOffsetX + x_offset, y - glyphData->renderOffsetY + y_offset, 0, color);
+            }
 
             x_pos += glyphData->glyphAdvanceX;
             ++printed;
@@ -482,7 +664,7 @@ uint16_t FreeTypeGX::drawText(int16_t x, int16_t y, const wchar_t *text, GXColor
 uint16_t FreeTypeGX::drawLongText(int16_t x, int16_t y, const wchar_t *text, GXColor color,
 		uint16_t textStyle, uint16_t lineDistance, uint16_t maxLines, uint16_t startWidth, uint16_t maxWidth)
 {
-	if (!text) return 0;
+	if (!text || !ftValid || !ftFace) return 0;
 
 	bool bIsTab;
 	uint16_t cur_line = 0;
@@ -555,11 +737,14 @@ uint16_t FreeTypeGX::drawLongText(int16_t x, int16_t y, const wchar_t *text, GXC
 		{
 			if (ftKerningEnabled && i > 0)
 			{
-			    FT_Get_Kerning(ftFace, fontData[text[i - 1]].glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
-				x_pos += pairDelta.x >> 6;
+			    std::map<wchar_t, ftgxCharData>::const_iterator prevItr = fontData.find(text[i - 1]);
+			    if (prevItr != fontData.end()) {
+			        FT_Get_Kerning(ftFace, prevItr->second.glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
+			        x_pos += pairDelta.x >> 6;
+			    }
 			}
 
-			if((startWidth == 0) || (x_pos + glyphData->glyphAdvanceX > startWidth)) {
+            if(glyphData->glyphDataTexture && ((startWidth == 0) || (x_pos + glyphData->glyphAdvanceX > startWidth))) {
 				GX_InitTexObj(&glyphTexture, glyphData->glyphDataTexture, glyphData->textureWidth, glyphData->textureHeight, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
 				copyTextureToFramebuffer(&glyphTexture, glyphData->textureWidth, glyphData->textureHeight, x + x_pos + glyphData->renderOffsetX + x_offset, y - glyphData->renderOffsetY + y_offset, 0, color);
 			}
@@ -597,7 +782,8 @@ void FreeTypeGX::drawTextFeature(int16_t x, int16_t y, uint16_t width, ftgxDataO
  */
 uint16_t FreeTypeGX::getWidth(const wchar_t *text)
 {
-    if(!text)
+    GuiScopedLock lock;
+    if(!text || !ftValid || !ftFace)
         return 0;
 
     uint16_t strWidth = 0;
@@ -623,8 +809,11 @@ uint16_t FreeTypeGX::getWidth(const wchar_t *text)
         {
             if (ftKerningEnabled && (i > 0))
             {
-                FT_Get_Kerning(ftFace, this->fontData[text[i - 1]].glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
-                strWidth += pairDelta.x >> 6;
+                std::map<wchar_t, ftgxCharData>::const_iterator prevItr = this->fontData.find(text[i - 1]);
+                if (prevItr != this->fontData.end()) {
+                    FT_Get_Kerning(ftFace, prevItr->second.glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
+                    strWidth += pairDelta.x >> 6;
+                }
             }
 
             strWidth += glyphData->glyphAdvanceX;
@@ -639,6 +828,9 @@ uint16_t FreeTypeGX::getWidth(const wchar_t *text)
 */
 uint16_t FreeTypeGX::getCharWidth(const wchar_t wChar, const wchar_t prevChar)
 {
+    GuiScopedLock lock;
+    if(!ftValid || !ftFace)
+        return 0;
     uint16_t strWidth = 0;
     ftgxCharData * glyphData = NULL;
 
@@ -656,9 +848,12 @@ uint16_t FreeTypeGX::getCharWidth(const wchar_t wChar, const wchar_t prevChar)
     {
         if (ftKerningEnabled && prevChar != 0x0000)
         {
-            FT_Vector pairDelta;
-            FT_Get_Kerning(ftFace, fontData[prevChar].glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
-            strWidth += pairDelta.x >> 6;
+            std::map<wchar_t, ftgxCharData>::const_iterator prevItr = fontData.find(prevChar);
+            if (prevItr != fontData.end()) {
+                FT_Vector pairDelta;
+                FT_Get_Kerning(ftFace, prevItr->second.glyphIndex, glyphData->glyphIndex, FT_KERNING_DEFAULT, &pairDelta);
+                strWidth += pairDelta.x >> 6;
+            }
         }
         strWidth += glyphData->glyphAdvanceX;
     }
@@ -677,6 +872,8 @@ uint16_t FreeTypeGX::getCharWidth(const wchar_t wChar, const wchar_t prevChar)
  */
 uint16_t FreeTypeGX::getHeight(const wchar_t *text)
 {
+    if(!ftValid || !ftFace)
+        return 0;
     ftgxDataOffset offset;
     this->getOffset(text, &offset);
     return offset.max - offset.min;
@@ -694,6 +891,15 @@ uint16_t FreeTypeGX::getHeight(const wchar_t *text)
  */
 void FreeTypeGX::getOffset(const wchar_t *text, ftgxDataOffset* offset, uint16_t widthLimit)
 {
+    if(!offset) return;
+    if(!text || !ftValid || !ftFace || !ftFace->size)
+    {
+        offset->ascender = 0;
+        offset->descender = 0;
+        offset->max = 0;
+        offset->min = 0;
+        return;
+    }
     int16_t strMax = 0, strMin = 9999;
     uint16_t currWidth = 0;
 
@@ -819,6 +1025,16 @@ void *FreeTypeGX::operator new(size_t size)
 	return p;
 }
 
+void *FreeTypeGX::operator new(size_t size, const std::nothrow_t&) noexcept
+{
+	return ft_malloc(size);
+}
+
+void FreeTypeGX::operator delete(void *p, const std::nothrow_t&) noexcept
+{
+	ft_free(p);
+}
+
 // overloaded delete operator
 void FreeTypeGX::operator delete(void *p)
 {
@@ -836,6 +1052,16 @@ void *FreeTypeGX::operator new[](size_t size)
 		throw ba;
 	}
 	return p;
+}
+
+void *FreeTypeGX::operator new[](size_t size, const std::nothrow_t&) noexcept
+{
+	return ft_malloc(size);
+}
+
+void FreeTypeGX::operator delete[](void *p, const std::nothrow_t&) noexcept
+{
+	ft_free(p);
 }
 
 // overloaded delete operator for arrays

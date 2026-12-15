@@ -28,7 +28,7 @@
 #ifndef TEXTPOINTER_H
 #define TEXTPOINTER_H
 
-#include "libwiigui/gui.h"
+#include "gui.h"
 
 class TextPointer : public GuiButton
 {

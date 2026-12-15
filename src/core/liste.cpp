@@ -1,6 +1,12 @@
 #include "liste.h"
 #include "settings.h"
 #include "main.h"
+#include "safety.h"
+#include "file_io.h"
+#include <sstream>
+#include <cerrno>
+#include <sys/stat.h>
+static bool historyWritable = false;
 
 /*************************************************************
                      IMPLEMENTAZIONE
@@ -17,16 +23,13 @@ int NoText( ListaDiTesto lista ) {
 
 ListaDiTesto InsText( ListaDiTesto lista ) {
 	ListaDiTesto punt;
-    punt=new Text;
+    punt=new Text{};
     punt->prox=lista;
 	return  punt;
 }
 
 void DistruggiText( ListaDiTesto lista ) {
-    if (NoText(lista)) return;
-    DistruggiText(lista->prox);
-    delete (lista->txt);
-    delete (lista);
+    while (lista) { Text *next = lista->prox; delete lista->txt; delete lista; lista = next; }
 }
 
 //Button
@@ -40,7 +43,7 @@ int NoButton( ListaDiBottoni lista ) {
 
 ListaDiBottoni InsButton( ListaDiBottoni lista, int outline ) {
 	ListaDiBottoni punt;
-    punt=new Button;
+    punt=new Button{};
     punt->refs=NULL;
     punt->label=NULL;
     punt->outline=outline;
@@ -49,10 +52,16 @@ ListaDiBottoni InsButton( ListaDiBottoni lista, int outline ) {
 }
 
 void DistruggiButton( ListaDiBottoni lista ) {
-    if (NoButton(lista)) return;
-    DistruggiButton(lista->prox);
-    delete (lista->btn);
-    delete (lista);
+    while (lista) {
+        Button *next = lista->prox;
+        delete lista->btn;
+        delete lista->label;
+        delete lista->tooltip;
+        delete lista->ownedImage;
+        delete lista->extraLabel;
+        delete lista;
+        lista = next;
+    }
 }
 
 //Input
@@ -65,17 +74,13 @@ int NoInput( ListaDiInput lista ) {
 }
 
 ListaDiInput InsInFondo( ListaDiInput lista, TipoElemento name, TipoElemento type, TipoElemento value, TipoElemento label ) {
-    ListaDiInput punt;
-    if( NoInput(lista) ) {
-        punt=new Input;
-        punt->name=name;
-        punt->type=type;
-        punt->value=value;
-        punt->label=label;
-        punt->prox=NULL;
-        return punt;
-    }
-    lista->prox=InsInFondo(lista->prox, name, type, value, label);
+    Input *punt = new Input{name, type, value, "", label, NULL};
+    if (!lista) return punt;
+    Input *last = lista;
+    size_t count = 1;
+    while (last->prox && count++ < 128) last = last->prox;
+    if (count >= 128) { delete punt; return lista; }
+    last->prox = punt;
     return lista;
 }
 
@@ -91,9 +96,7 @@ void SetOption( ListaDiInput element, TipoElemento value )
 }
 
 void DistruggiInput( ListaDiInput lista ) {
-    if (NoInput(lista)) return;
-    DistruggiInput(lista->prox);
-    delete (lista);
+    while (lista) { Input *next = lista->prox; delete lista; lista = next; }
 }
 
 //Image
@@ -107,7 +110,7 @@ int NoImg( ListaDiImg lista ) {
 
 ListaDiImg InsImg( ListaDiImg lista ) {
 	ListaDiImg punt;
-    punt=new Image;
+    punt=new Image{};
     punt->tag = NULL;
     punt->imgdata = NULL;
     punt->fetched = false;
@@ -116,11 +119,7 @@ ListaDiImg InsImg( ListaDiImg lista ) {
 }
 
 void DistruggiImg( ListaDiImg lista ) {
-    if (NoImg(lista)) return;
-    DistruggiImg(lista->prox);
-    delete (lista->img);
-    delete (lista->imgdata);
-    delete (lista);
+    while (lista) { Image *next = lista->prox; delete lista->img; delete lista->imgdata; delete lista; lista = next; }
 }
 
 //Index
@@ -133,7 +132,7 @@ int NoIndex( Indice lista ) {
 }
 
 Indice InsIndex( Indice lista ) {
-	Indice punt=new Index;
+	Indice punt=new Index{};
     if (!NoIndex(lista))
         lista->prec = punt;
     punt->prec = NULL;
@@ -142,9 +141,7 @@ Indice InsIndex( Indice lista ) {
 }
 
 void DistruggiIndex( Indice lista ) {
-    if (NoIndex(lista)) return;
-    DistruggiIndex(lista->prox);
-    delete (lista);
+    while (lista) { Index *next = lista->prox; delete lista; lista = next; }
 }
 
 //History
@@ -165,6 +162,7 @@ int NoUrls( History lista ) {
 }
 
 History InsUrl( History lista, char *url ) {
+    if (!url || !wbl::httpUrl(url)) return lista;
 	History punt=new Url;
 	punt->url=url;
     if (!NoUrls(lista)) {
@@ -173,54 +171,56 @@ History InsUrl( History lista, char *url ) {
     }
     punt->prox = NULL;
     punt->prec = lista;
-	return punt;
+    History oldest = RewindHistory(punt);
+    size_t count = 0;
+    for (History entry = oldest; entry; entry = entry->prox) ++count;
+    while (count-- > 128 && oldest != punt) {
+        History next = oldest->prox;
+        next->prec = NULL;
+        delete oldest;
+        oldest = next;
+    }
+    return punt;
 }
 
 void DistruggiHistory( History lista, int prox ) {
-    if (NoUrls(lista)) return;
-    if (prox)
-        DistruggiHistory(lista->prox, prox);
-    else
-        DistruggiHistory(lista->prec, prox);
-    delete (lista);
+    while (lista) { History next = prox ? lista->prox : lista->prec; delete lista; lista = next; }
 }
 
 void FreeHistory( History lista ) {
-    if (lista)
-        DistruggiHistory(lista->prox,1);
-    DistruggiHistory(lista,0);
+    DistruggiHistory(RewindHistory(lista), 1);
 }
 
 void DumpList ( History lista, const char * file ) {
-    char path[256];
-    snprintf(path, 256, "%s/appdata/history.txt", Settings.AppPath);
-    FILE * fp=fopen(path, "w");
-    if (!fp)
-        return;
-
-    lista=RewindHistory(lista);
-    while (!NoUrls(lista)) {
-        fprintf(fp, "%s\r\n", lista->url.c_str());
-        lista=lista->prox;
-    }
-    fprintf(fp, "# End List");
-    fclose(fp);
+    (void)file;
+    if (!Settings.CanSave() || !historyWritable) return;
+    const std::string path = std::string(Settings.AppPath) + "appdata/history.txt";
+    std::string data;
+    for (lista = RewindHistory(lista); lista; lista = lista->prox)
+        if (wbl::httpUrl(lista->url)) data += lista->url + "\n";
+    data += "# End List\n";
+    wbl::writeRecoverable(path.c_str(), data.data(), data.size());
 }
 
 History LoadList ( const char * file ) {
-    char path[512];
-    snprintf(path, 512, "%s/appdata/history.txt", Settings.AppPath);
-    FILE * fp=fopen(path, "r");
-    if (!fp)
+    (void)file;
+    std::string data;
+    const std::string path = std::string(Settings.AppPath) + "appdata/history.txt";
+    if (!wbl::readBounded(path.c_str(), data, 128 * (wbl::MaxUrl + 1))) {
+        struct stat status;
+        historyWritable = stat(path.c_str(), &status) != 0 && errno == ENOENT;
         return NULL;
-
-    History lista = NULL;
-    while (!feof(fp)) {
-        fscanf(fp, "%s", path);
-        if (strchr(path, '#'))
-            break;
-        lista=InsUrl(lista, path);
     }
-    fclose(fp);
+    std::istringstream input(data);
+    std::string line;
+    History lista = NULL;
+    bool valid = true, sentinel = false;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "# End List") { sentinel = true; break; }
+        if (wbl::httpUrl(line)) lista = InsUrl(lista, &line[0]);
+        else valid = false;
+    }
+    historyWritable = valid && sentinel;
     return lista;
 }

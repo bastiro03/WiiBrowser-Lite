@@ -24,6 +24,7 @@ static u32 delay[4];
 GuiTrigger::GuiTrigger()
 {
 	chan = -1;
+	type = TRIGGER_SIMPLE;
 	memset(&wpaddata, 0, sizeof(WPADData));
 	memset(&pad, 0, sizeof(PADData));
 	wpad = &wpaddata;
@@ -96,6 +97,8 @@ void GuiTrigger::SetButtonOnlyInFocusTrigger(s32 ch, u32 wiibtns, u16 gcbtns)
 s8 GuiTrigger::WPAD_Stick(u8 stick, int axis)
 {
 	#ifdef HW_RVL
+	if (!wpad)
+		return 0;
 
 	float mag = 0.0;
 	float ang = 0.0;
@@ -157,14 +160,19 @@ s8 GuiTrigger::WPAD_StickY(u8 stick)
 
 bool GuiTrigger::Left()
 {
-	u32 wiibtn = WPAD_BUTTON_LEFT;
+	if (chan < 0 || chan >= 4)
+		return false;
 
-	if((wpad->btns_d | wpad->btns_h) & (wiibtn | WPAD_CLASSIC_BUTTON_LEFT)
+	u32 wiibtn = WPAD_BUTTON_LEFT;
+	u32 wpadBtnsD = wpad ? wpad->btns_d : 0;
+	u32 wpadBtnsH = wpad ? wpad->btns_h : 0;
+
+	if((wpadBtnsD | wpadBtnsH) & (wiibtn | WPAD_CLASSIC_BUTTON_LEFT)
 			|| (pad.btns_d | pad.btns_h) & PAD_BUTTON_LEFT
 			|| pad.stickX < -PADCAL
 			|| WPAD_StickX(0) < -PADCAL)
 	{
-		if(wpad->btns_d & (wiibtn | WPAD_CLASSIC_BUTTON_LEFT)
+		if(wpadBtnsD & (wiibtn | WPAD_CLASSIC_BUTTON_LEFT)
 			|| pad.btns_d & PAD_BUTTON_LEFT)
 		{
 			prev[chan] = gettime();
@@ -190,14 +198,19 @@ bool GuiTrigger::Left()
 
 bool GuiTrigger::Right()
 {
-	u32 wiibtn = WPAD_BUTTON_RIGHT;
+	if (chan < 0 || chan >= 4)
+		return false;
 
-	if((wpad->btns_d | wpad->btns_h) & (wiibtn | WPAD_CLASSIC_BUTTON_RIGHT)
+	u32 wiibtn = WPAD_BUTTON_RIGHT;
+	u32 wpadBtnsD = wpad ? wpad->btns_d : 0;
+	u32 wpadBtnsH = wpad ? wpad->btns_h : 0;
+
+	if((wpadBtnsD | wpadBtnsH) & (wiibtn | WPAD_CLASSIC_BUTTON_RIGHT)
 			|| (pad.btns_d | pad.btns_h) & PAD_BUTTON_RIGHT
 			|| pad.stickX > PADCAL
 			|| WPAD_StickX(0) > PADCAL)
 	{
-		if(wpad->btns_d & (wiibtn | WPAD_CLASSIC_BUTTON_RIGHT)
+		if(wpadBtnsD & (wiibtn | WPAD_CLASSIC_BUTTON_RIGHT)
 			|| pad.btns_d & PAD_BUTTON_RIGHT)
 		{
 			prev[chan] = gettime();
@@ -223,14 +236,19 @@ bool GuiTrigger::Right()
 
 bool GuiTrigger::Up()
 {
-	u32 wiibtn = WPAD_BUTTON_UP;
+	if (chan < 0 || chan >= 4)
+		return false;
 
-	if((wpad->btns_d | wpad->btns_h) & (wiibtn | WPAD_CLASSIC_BUTTON_UP)
+	u32 wiibtn = WPAD_BUTTON_UP;
+	u32 wpadBtnsD = wpad ? wpad->btns_d : 0;
+	u32 wpadBtnsH = wpad ? wpad->btns_h : 0;
+
+	if((wpadBtnsD | wpadBtnsH) & (wiibtn | WPAD_CLASSIC_BUTTON_UP)
 			|| (pad.btns_d | pad.btns_h) & PAD_BUTTON_UP
 			|| pad.stickY > PADCAL
 			|| WPAD_StickY(0) > PADCAL)
 	{
-		if(wpad->btns_d & (wiibtn | WPAD_CLASSIC_BUTTON_UP)
+		if(wpadBtnsD & (wiibtn | WPAD_CLASSIC_BUTTON_UP)
 			|| pad.btns_d & PAD_BUTTON_UP)
 		{
 			prev[chan] = gettime();
@@ -256,14 +274,19 @@ bool GuiTrigger::Up()
 
 bool GuiTrigger::Down()
 {
-	u32 wiibtn = WPAD_BUTTON_DOWN;
+	if (chan < 0 || chan >= 4)
+		return false;
 
-	if((wpad->btns_d | wpad->btns_h) & (wiibtn | WPAD_CLASSIC_BUTTON_DOWN)
+	u32 wiibtn = WPAD_BUTTON_DOWN;
+	u32 wpadBtnsD = wpad ? wpad->btns_d : 0;
+	u32 wpadBtnsH = wpad ? wpad->btns_h : 0;
+
+	if((wpadBtnsD | wpadBtnsH) & (wiibtn | WPAD_CLASSIC_BUTTON_DOWN)
 			|| (pad.btns_d | pad.btns_h) & PAD_BUTTON_DOWN
 			|| pad.stickY < -PADCAL
 			|| WPAD_StickY(0) < -PADCAL)
 	{
-		if(wpad->btns_d & (wiibtn | WPAD_CLASSIC_BUTTON_DOWN)
+		if(wpadBtnsD & (wiibtn | WPAD_CLASSIC_BUTTON_DOWN)
 			|| pad.btns_d & PAD_BUTTON_DOWN)
 		{
 			prev[chan] = gettime();

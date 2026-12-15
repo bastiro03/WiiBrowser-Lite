@@ -49,7 +49,8 @@ GuiTooltip::GuiTooltip(const char *t)
 	leftImage.SetParent(this);
 	tileImage.SetParent(this);
 	rightImage.SetParent(this);
-	text->SetParent(this);
+	if(text)
+		text->SetParent(this);
 
 	time1 = time2 = 0;
 	time3 = time4 = 0;
@@ -63,7 +64,14 @@ GuiTooltip::~GuiTooltip()
 	if(text)
 		delete text;
     if(origtext)
-		delete origtext;
+		delete[] origtext;
+}
+
+void GuiTooltip::CleanupSharedImages()
+{
+	delete tooltipLeft; tooltipLeft = NULL;
+	delete tooltipTile; tooltipTile = NULL;
+	delete tooltipRight; tooltipRight = NULL;
 }
 
 float GuiTooltip::GetScale()
@@ -92,7 +100,8 @@ void GuiTooltip::SetText(const char * t)
     text->SetScroll(SCROLL_HORIZONTAL);
 
 	int bound = text->GetTextWidth() < text->GetMaxWidth() ? text->GetTextWidth() : text->GetMaxWidth();
-	int tile = ((float)bound / (float)tileImage.GetWidth()) + 1;
+	int tileW = tileImage.GetWidth();
+	int tile = tileW > 0 ? (int)(((float)bound / (float)tileW) + 1) : 0;
 
 	if(tile < 0)
 		tile = 0;
@@ -100,59 +109,68 @@ void GuiTooltip::SetText(const char * t)
 	leftImage.SetPosition(offsetHr, offsetVr);
 	tileImage.SetPosition(leftImage.GetWidth() + offsetHr, offsetVr);
 	tileImage.SetTile(tile);
-	rightImage.SetPosition(leftImage.GetWidth() + tile * tileImage.GetWidth() + offsetHr, offsetVr);
-	width = leftImage.GetWidth() + tile * tileImage.GetWidth() + rightImage.GetWidth();
+	rightImage.SetPosition(leftImage.GetWidth() + tile * tileW + offsetHr, offsetVr);
+	width = leftImage.GetWidth() + tile * tileW + rightImage.GetWidth();
 }
 
 void GuiTooltip::SetOffset(int hOff, int vOff)
 {
     offsetHr = hOff;
     offsetVr = vOff;
-    text->SetPosition(offsetHr, offsetVr);
+    if(text)
+        text->SetPosition(offsetHr, offsetVr);
 
-	int tile = ((float)text->GetTextWidth() / (float)tileImage.GetWidth()) + 1;
+	int tileW = tileImage.GetWidth();
+	int tile = (text && tileW > 0) ? (int)(((float)text->GetTextWidth() / (float)tileW) + 1) : 0;
 	if(tile < 0)
 		tile = 0;
 
     leftImage.SetPosition(offsetHr, offsetVr);
 	tileImage.SetPosition(leftImage.GetWidth() + offsetHr, offsetVr);
-	rightImage.SetPosition(leftImage.GetWidth() + tile * tileImage.GetWidth() + offsetHr, offsetVr);
+	rightImage.SetPosition(leftImage.GetWidth() + tile * tileW + offsetHr, offsetVr);
 }
 
 void GuiTooltip::ResetText()
 {
-	if(text)
-		text->ResetText();
+	if(!text)
+		return;
+	text->ResetText();
 
-	int tile = ((float)text->GetTextWidth() / (float)tileImage.GetWidth()) + 1;
+	int tileW = tileImage.GetWidth();
+	int tile = tileW > 0 ? (int)(((float)text->GetTextWidth() / (float)tileW) + 1) : 0;
 
 	if(tile < 0)
 		tile = 0;
 
 	tileImage.SetTile(tile);
-	rightImage.SetPosition(leftImage.GetWidth() + tile * tileImage.GetWidth(), 0);
-	width = leftImage.GetWidth() + tile * tileImage.GetWidth() + rightImage.GetWidth();
+	rightImage.SetPosition(leftImage.GetWidth() + tile * tileW, 0);
+	width = leftImage.GetWidth() + tile * tileW + rightImage.GetWidth();
 }
 
 void GuiTooltip::OnEffectFinished(GuiElement *e)
 {
-    if(!origtext)
+    (void)e;
+    if(!origtext || !text)
         return;
 
     if(this->GetAlpha() == 0)
     {
         text->SetText(origtext);
-        this->GetParent()->ResetState();
+        if(this->GetParent())
+            this->GetParent()->ResetState();
     }
 }
 
 void GuiTooltip::SetTimeout(const char *replace, int sec)
 {
+    if(!text)
+        return;
+
     if(!replace)
         replace = text->GetText();
 
     if(origtext)
-		delete origtext;
+		delete[] origtext;
 
     origtext = new char [strlen(text->GetText())+1];
     strcpy(origtext, text->GetText());
@@ -162,7 +180,8 @@ void GuiTooltip::SetTimeout(const char *replace, int sec)
     timeout = sec;
     SetEffect(EFFECT_FADE, 20);
 
-    this->GetParent()->SetState(STATE_HIGHLIGHTED);
+    if(this->GetParent())
+        this->GetParent()->SetState(STATE_HIGHLIGHTED);
 }
 
 /*

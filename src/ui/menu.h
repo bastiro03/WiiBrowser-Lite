@@ -14,11 +14,11 @@
 #undef TIME
 #undef DEBUG
 
-#include <libwiigui/gui.h>
+#include "gui.h"
 #include <curl/multi.h>
 
 #include <ogcsys.h>
-#include <update.h>
+#include "update.h"
 #include <string>
 
 extern "C" {
@@ -28,13 +28,14 @@ extern "C" {
 void InitGUIThreads();
 void MainMenu(int menuitem);
 void StopGUIThreads();
+void DeinitGUIThreads();
 void Cleanup();
 
 void EnableVideoImg();
 bool VideoImgVisible();
 bool LoadYouTubeFile(char *newurl, char *data);
 
-extern u8 HWButton;
+extern volatile u8 HWButton;
 extern char new_page[];
 
 extern CURL *curl_handle;

@@ -11,7 +11,8 @@
  ***************************************************************************/
 
 #include "gui.h"
-#include "../gettext.h"
+#include "gui_lock.h"
+#include "gettext.h"
 
 static GXColor presetColor = (GXColor){255, 255, 255, 255};
 static int presetSize = 0;
@@ -28,10 +29,11 @@ static u16 presetStyle = 0;
  */
 GuiText::GuiText(const char * t, int s, GXColor c)
 {
+    GuiScopedLock lock;
 	origText = NULL;
 	text = NULL;
 	font = NULL;
-	size = s;
+	size = s < 1 ? 1 : (s > MAX_FONT_SIZE ? MAX_FONT_SIZE : s);
 	currentSize = size;
 	color = c;
 	alpha = c.a;
@@ -58,11 +60,17 @@ GuiText::GuiText(const char * t, int s, GXColor c)
         if(currentSize > MAX_FONT_SIZE)
             currentSize = MAX_FONT_SIZE;
 
-        if(!fontSystem[currentSize])
+        FreeTypeGX *fs = fontSystem[currentSize];
+        if(!fs || !fs->isValid())
         {
-            fontSystem[currentSize] = new FreeTypeGX(currentSize);
+            if(fs) { delete fs; fontSystem[currentSize] = nullptr; }
+            fontSystem[currentSize] = new (std::nothrow) FreeTypeGX(currentSize);
+            fs = fontSystem[currentSize];
         }
-		textWidth = fontSystem[currentSize]->getWidth(text);
+        if(fs && fs->isValid() && text)
+            textWidth = fs->getWidth(text);
+        else
+            textWidth = 0;
 	}
 
 	for(int i=0; i < MAX_LINES; i++)
@@ -72,10 +80,11 @@ GuiText::GuiText(const char * t, int s, GXColor c)
 
 GuiText::GuiText(const wchar_t * t, int s, GXColor c)
 {
+    GuiScopedLock lock;
     origText = NULL;
 	text = NULL;
 	font = NULL;
-	size = s;
+	size = s < 1 ? 1 : (s > MAX_FONT_SIZE ? MAX_FONT_SIZE : s);
 	currentSize = size;
 	color = c;
 	alpha = c.a;
@@ -106,11 +115,17 @@ GuiText::GuiText(const wchar_t * t, int s, GXColor c)
         if(currentSize > MAX_FONT_SIZE)
             currentSize = MAX_FONT_SIZE;
 
-        if(!fontSystem[currentSize])
+        FreeTypeGX *fs = fontSystem[currentSize];
+        if(!fs || !fs->isValid())
         {
-            fontSystem[currentSize] = new FreeTypeGX(currentSize);
+            if(fs) { delete fs; fontSystem[currentSize] = nullptr; }
+            fontSystem[currentSize] = new (std::nothrow) FreeTypeGX(currentSize);
+            fs = fontSystem[currentSize];
         }
-		textWidth = fontSystem[currentSize]->getWidth(text);
+        if(fs && fs->isValid() && text)
+            textWidth = fs->getWidth(text);
+        else
+            textWidth = 0;
 	}
 
     for(int i=0; i < MAX_LINES; i++)
@@ -123,10 +138,11 @@ GuiText::GuiText(const wchar_t * t, int s, GXColor c)
  */
 GuiText::GuiText(const char * t)
 {
+    GuiScopedLock lock;
 	origText = NULL;
 	text = NULL;
 	font = NULL;
-	size = presetSize;
+	size = presetSize < 1 ? 20 : (presetSize > MAX_FONT_SIZE ? MAX_FONT_SIZE : presetSize);
 	currentSize = size;
 	color = presetColor;
 	alpha = presetColor.a;
@@ -156,11 +172,17 @@ GuiText::GuiText(const char * t)
         if(currentSize > MAX_FONT_SIZE)
             currentSize = MAX_FONT_SIZE;
 
-        if(!fontSystem[currentSize])
+        FreeTypeGX *fs = fontSystem[currentSize];
+        if(!fs || !fs->isValid())
         {
-            fontSystem[currentSize] = new FreeTypeGX(currentSize);
+            if(fs) { delete fs; fontSystem[currentSize] = nullptr; }
+            fontSystem[currentSize] = new (std::nothrow) FreeTypeGX(currentSize);
+            fs = fontSystem[currentSize];
         }
-		textWidth = fontSystem[currentSize]->getWidth(text);
+        if(fs && fs->isValid() && text)
+            textWidth = fs->getWidth(text);
+        else
+            textWidth = 0;
 	}
 
 	for(int i=0; i < MAX_LINES; i++)
@@ -173,6 +195,7 @@ GuiText::GuiText(const char * t)
  */
 GuiText::~GuiText()
 {
+    GuiScopedLock lock;
 	if(origText)
 		free(origText);
 	if(text)
@@ -189,10 +212,12 @@ GuiText::~GuiText()
 
 void GuiText::ClearDynamicText()
 {
-    for(int i=0; i < textDynNum; i++)
+    GuiScopedLock lock;
+    for(int i=0; i < MAX_LINES; i++)
     {
         if(textDyn[i])
             delete [] textDyn[i];
+        textDyn[i] = NULL;
     }
 
     textDynNum = 0;
@@ -200,6 +225,7 @@ void GuiText::ClearDynamicText()
 
 void GuiText::SetText(const char * t)
 {
+    GuiScopedLock lock;
 	if(origText)
 		free(origText);
 	if(text)
@@ -219,15 +245,23 @@ void GuiText::SetText(const char * t)
 		if(!text)
 		    return;
 
-		if(!fontSystem[currentSize])
-            fontSystem[currentSize] = new FreeTypeGX(currentSize);
-
-		textWidth = fontSystem[currentSize]->getWidth(text);
+		FreeTypeGX *fs = fontSystem[currentSize];
+		if(!fs || !fs->isValid())
+		{
+		    if(fs) { delete fs; fontSystem[currentSize] = nullptr; }
+		    fontSystem[currentSize] = new (std::nothrow) FreeTypeGX(currentSize);
+		    fs = fontSystem[currentSize];
+		}
+		if(fs && fs->isValid() && text)
+		    textWidth = fs->getWidth(text);
+		else
+		    textWidth = 0;
 	}
 }
 
 void GuiText::SetWText(wchar_t * t)
 {
+    GuiScopedLock lock;
 	if(origText)
 		free(origText);
 	if(text)
@@ -242,12 +276,21 @@ void GuiText::SetWText(wchar_t * t)
 
     if(t)
 	{
-		text = wcsdup(t);
+        const size_t count = wcslen(t) + 1;
+        text = new (std::nothrow) wchar_t[count];
+        if (text) wmemcpy(text, t, count);
 
-		if(!fontSystem[currentSize])
-            fontSystem[currentSize] = new FreeTypeGX(currentSize);
-
-		textWidth = fontSystem[currentSize]->getWidth(text);
+		FreeTypeGX *fs = fontSystem[currentSize];
+		if(!fs || !fs->isValid())
+		{
+		    if(fs) { delete fs; fontSystem[currentSize] = nullptr; }
+		    fontSystem[currentSize] = new (std::nothrow) FreeTypeGX(currentSize);
+		    fs = fontSystem[currentSize];
+		}
+		if(fs && fs->isValid() && text)
+		    textWidth = fs->getWidth(text);
+		else
+		    textWidth = 0;
 	}
 }
 
@@ -281,6 +324,7 @@ void GuiText::SetSpace(bool space)
 
 void GuiText::SetMaxWidth(int width)
 {
+    GuiScopedLock lock;
 	maxWidth = width;
 
 	ClearDynamicText();
@@ -293,19 +337,23 @@ int GuiText::GetMaxWidth()
 
 char * GuiText::GetText()
 {
-    return origText;
+    static char empty[] = "";
+    return origText ? origText : empty;
 }
 
 int GuiText::GetTextWidth()
 {
 	if(!text)
 		return 0;
-
-	return (font ? font : fontSystem[currentSize])->getWidth(text);
+	FreeTypeGX *f = font ? font : fontSystem[currentSize];
+	if(!f || !f->isValid())
+		return 0;
+	return f->getWidth(text);
 }
 
 void GuiText::SetWrap(bool w, int width)
 {
+    GuiScopedLock lock;
 	wrap = w;
 	maxWidth = width;
 
@@ -314,6 +362,7 @@ void GuiText::SetWrap(bool w, int width)
 
 void GuiText::SetScroll(int s)
 {
+    GuiScopedLock lock;
 	if(textScroll == s)
 		return;
 
@@ -374,6 +423,7 @@ void GuiText::SetAlignment(int hor, int vert)
  */
 bool GuiText::SetFont(const u8 *fontbuffer, const u32 filesize)
 {
+    GuiScopedLock lock;
     if(!fontbuffer || !filesize)
         return false;
 
@@ -382,14 +432,24 @@ bool GuiText::SetFont(const u8 *fontbuffer, const u32 filesize)
         delete font;
         font = NULL;
     }
-	font = new FreeTypeGX(currentSize, fontbuffer, filesize);
-	textWidth = font->getWidth(text);
+	FreeTypeGX *nf = new (std::nothrow) FreeTypeGX(currentSize, fontbuffer, filesize);
+	if(!nf || !nf->isValid())
+	{
+	    delete nf;
+	    return false;
+	}
+	font = nf;
+	if(text)
+	    textWidth = font->getWidth(text);
+	else
+	    textWidth = 0;
 
 	return true;
 }
 
 void GuiText::ResetText()
 {
+    GuiScopedLock lock;
 	if(!origText)
 		return;
 	if(text)
@@ -432,7 +492,7 @@ bool GuiText::IsOver(int x, int y)
 
 void GuiText::Select(GuiTrigger * t)
 {
-    if (textModel != ANCHOR)
+    if (textModel != ANCHOR || !t || !t->wpad)
         return;
 
     if(t->wpad->ir.valid && t->chan >= 0)
@@ -461,6 +521,7 @@ const wchar_t * GuiText::GetDynText(int ind)
  */
 void GuiText::Draw()
 {
+    GuiScopedLock lock;
 	if(!text)
 		return;
 
@@ -471,31 +532,51 @@ void GuiText::Draw()
 	c.a = this->GetAlpha();
 
 	int newSize = size*this->GetScale();
+    if (newSize < 1) newSize = 1;
 
 	if(newSize > MAX_FONT_SIZE)
 		newSize = MAX_FONT_SIZE;
 
-    if(!fontSystem[newSize])
+    FreeTypeGX *curFS = fontSystem[newSize];
+    if(!curFS || !curFS->isValid())
     {
-        fontSystem[newSize] = new FreeTypeGX(newSize);
-        if(text)
-            textWidth = (font ? font : fontSystem[newSize])->getWidth(text);
+        if(curFS) { delete curFS; fontSystem[newSize] = nullptr; }
+        fontSystem[newSize] = new (std::nothrow) FreeTypeGX(newSize);
+        curFS = fontSystem[newSize];
+        if(curFS && curFS->isValid() && text)
+            textWidth = (font && font->isValid() ? font : curFS)->getWidth(text);
+        else if(text)
+            textWidth = 0;
+    }
+    else if(!fontSystem[newSize]->isValid())
+    {
+        textWidth = 0;
     }
 
 	if(newSize != currentSize)
 	{
-	    if(font)
+	    if(font && font->isValid())
 	    {
 	        font->ChangeFontSize(newSize);
 	    }
         if(text)
-            textWidth = (font ? font : fontSystem[newSize])->getWidth(text);
+        {
+            FreeTypeGX *f = (font && font->isValid()) ? font : fontSystem[newSize];
+            if(f && f->isValid())
+                textWidth = f->getWidth(text);
+            else
+                textWidth = 0;
+        }
 		currentSize = newSize;
 	}
 
 	if(maxWidth == 0)
 	{
-        (font ? font : fontSystem[currentSize])->drawText(this->GetLeft(), this->GetTop(), text, c, style, textWidth);
+	    FreeTypeGX *useFont = (font && font->isValid()) ? font : fontSystem[currentSize];
+	    if(useFont && useFont->isValid())
+	    {
+	        useFont->drawText(this->GetLeft(), this->GetTop(), text, c, style, textWidth);
+	    }
 		this->UpdateEffects();
 		return;
 	}
@@ -512,7 +593,7 @@ void GuiText::Draw()
 			int lastSpaceIndex = -1;
 			int currentWidth = 0;
 
-			while(ch < textlen && linenum < linestodraw)
+			while(ch < textlen && linenum < linestodraw && linenum < MAX_LINES)
 			{
 				if(n == 0)
 					textDyn[linenum] = new wchar_t[textlen + 1];
@@ -521,7 +602,10 @@ void GuiText::Draw()
 				textDyn[linenum][n+1] = 0;
 
 				// currentWidth += (font ? font : fontSystem[currentSize])->getCharWidth(text[ch]);
-				currentWidth = (font ? font : fontSystem[currentSize])->getWidth(textDyn[linenum]);
+				{
+				    FreeTypeGX *useFont = (font && font->isValid()) ? font : fontSystem[currentSize];
+				    currentWidth = (useFont && useFont->isValid()) ? useFont->getWidth(textDyn[linenum]) : 0;
+				}
 
                 if(currentWidth > ((linenum == 0 || (style & FTGX_JUSTIFY_MASK) != FTGX_JUSTIFY_LEFT) ? maxWidth : screenwidth-80))
                 {
@@ -561,9 +645,11 @@ void GuiText::Draw()
 		int top  = this->GetTop() + voffset;
 
 		for(int i=0; i < textDynNum; ++i) {
+		    FreeTypeGX *useFont = (font && font->isValid()) ? font : fontSystem[currentSize];
+		    if(!useFont || !useFont->isValid()) continue;
 		    if (i == 0)
-                (font ? font : fontSystem[currentSize])->drawText(left, top+i*lineheight, textDyn[i], c, style);
-			else (font ? font : fontSystem[currentSize])->drawText(leftPoint, top+i*lineheight, textDyn[i], c, style);
+                useFont->drawText(left, top+i*lineheight, textDyn[i], c, style);
+			else useFont->drawText(leftPoint, top+i*lineheight, textDyn[i], c, style);
 		}
 	}
 	else
@@ -571,11 +657,16 @@ void GuiText::Draw()
 		if(textDynNum == 0)
 		{
             textDynNum = 1;
-            textDyn[0] = wcsdup(text);
+                textDyn[0] = new (std::nothrow) wchar_t[textlen + 1];
+                if (!textDyn[0]) { textDynNum = 0; return; }
+                wmemcpy(textDyn[0], text, textlen + 1);
             int len = wcslen(textDyn[0]);
-
-            while((font ? font : fontSystem[currentSize])->getWidth(textDyn[0]) > maxWidth)
-                textDyn[0][--len] = 0;
+            FreeTypeGX *useFont = (font && font->isValid()) ? font : fontSystem[currentSize];
+            if(useFont && useFont->isValid())
+            {
+                while(useFont->getWidth(textDyn[0]) > maxWidth && len > 0)
+                    textDyn[0][--len] = 0;
+            }
 		}
 
 		if(textScroll == SCROLL_DOTTED)
@@ -588,7 +679,8 @@ void GuiText::Draw()
 
 		if(textScroll == SCROLL_HORIZONTAL)
 		{
-			if((font ? font : fontSystem[currentSize])->getWidth(text) > maxWidth && (FrameTimer % textScrollDelay == 0))
+			FreeTypeGX *useFontH = (font && font->isValid()) ? font : fontSystem[currentSize];
+			if(useFontH && useFontH->isValid() && useFontH->getWidth(text) > maxWidth && (FrameTimer % textScrollDelay == 0))
 			{
 				if(textScrollInitialDelay)
 				{
@@ -614,28 +706,36 @@ void GuiText::Draw()
                         dynlen += 2;
                     }
 
-                    if((font ? font : fontSystem[currentSize])->getWidth(textDyn[0]) > maxWidth)
+                    FreeTypeGX *useFont2 = (font && font->isValid()) ? font : fontSystem[currentSize];
+                    if(useFont2 && useFont2->isValid())
                     {
-                        while((font ? font : fontSystem[currentSize])->getWidth(textDyn[0]) > maxWidth)
-                            textDyn[0][--dynlen] = 0;
-                    }
-                    else
-                    {
-                        int i = 0;
-                        while((font ? font : fontSystem[currentSize])->getWidth(textDyn[0]) < maxWidth && dynlen+1 < textlen)
+                        if(useFont2->getWidth(textDyn[0]) > maxWidth)
                         {
-                            textDyn[0][dynlen] = text[i++];
-                            textDyn[0][++dynlen] = 0;
+                            while(useFont2->getWidth(textDyn[0]) > maxWidth && dynlen > 0)
+                                textDyn[0][--dynlen] = 0;
                         }
+                        else
+                        {
+                            int i = 0;
+                            while(useFont2->getWidth(textDyn[0]) < maxWidth && dynlen+1 < textlen)
+                            {
+                                textDyn[0][dynlen] = text[i++];
+                                textDyn[0][++dynlen] = 0;
+                            }
 
-                        if((font ? font : fontSystem[currentSize])->getWidth(textDyn[0]) > maxWidth)
-                            textDyn[0][dynlen-2] = 0;
-                        else textDyn[0][dynlen-1] = 0;
+                            if(useFont2->getWidth(textDyn[0]) > maxWidth && dynlen >= 2)
+                                textDyn[0][dynlen-2] = 0;
+                            else if(dynlen >= 1) textDyn[0][dynlen-1] = 0;
+                        }
                     }
                 }
 			}
 		}
-		(font ? font : fontSystem[currentSize])->drawText(this->GetLeft(), this->GetTop(), textDyn[0], c, style);
+		{
+		    FreeTypeGX *useFont = (font && font->isValid()) ? font : fontSystem[currentSize];
+		    if(useFont && useFont->isValid())
+		        useFont->drawText(this->GetLeft(), this->GetTop(), textDyn[0], c, style);
+		}
 	}
 	this->UpdateEffects();
 }

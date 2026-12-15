@@ -28,7 +28,7 @@
 #ifndef TEXTEDITOR_H
 #define TEXTEDITOR_H
 
-#include "libwiigui/gui.h"
+#include "gui.h"
 #include "TextPointer.h"
 
 //!Display a list of files

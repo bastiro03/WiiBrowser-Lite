@@ -96,7 +96,7 @@ expand_escape(const char *str)
 			++cp;
 			break;
 		case '\\':
-			*rp = '\\';
+			*rp++ = '\\';
 			++cp;
 			break;
 		case '0':
@@ -121,11 +121,11 @@ expand_escape(const char *str)
 					ch += *cp++ - '0';
 				}
 			}
-			*rp = ch;
+			*rp++ = (char)ch;
 		}
 			break;
 		default:
-			*rp = '\\';
+			*rp++ = '\\';
 			break;
 		}
 
@@ -156,6 +156,8 @@ static MSG *setMSG(const char *msgid, const char *msgstr)
 	if (!msg)
 	{
 		msg = (MSG *) malloc(sizeof(MSG));
+		if (!msg)
+			return NULL;
 		msg->id = id;
 		msg->msgstr = NULL;
 		msg->next = baseMSG;
@@ -185,19 +187,22 @@ static void gettextCleanUp(void)
 	}
 }
 
-static char * memfgets(char * dst, int maxlen, char * src)
+static const char * memfgets(char * dst, int maxlen, const char * src, const char * eof)
 {
-	if(!src || !dst || maxlen <= 0)
+	if(!src || !eof || src >= eof || !dst || maxlen <= 0)
 		return NULL;
 
-	char * newline = strchr(src, '\n');
+	const char * cursor = src;
+	while (cursor < eof && *cursor != '\n')
+		++cursor;
 
-	if(newline == NULL)
-		return NULL;
+	size_t len = (size_t)(cursor - src);
+	if (len >= (size_t)maxlen)
+		len = (size_t)maxlen - 1;
+	memcpy(dst, src, len);
+	dst[len] = 0;
 
-	memcpy(dst, src, (newline-src));
-	dst[(newline-src)] = 0;
-	return ++newline;
+	return (cursor < eof) ? (cursor + 1) : eof;
 }
 
 bool LoadLanguage()
@@ -205,10 +210,10 @@ bool LoadLanguage()
 	char line[200];
 	char *lastID = NULL;
 
-	char *file = NULL, *eof;
+	const char *file = NULL, *eof = NULL;
 
 	switch (Settings.Language) {
-        case LANG_ENGLISH: file = (char *)en_lang; eof = file + en_lang_size; break;
+        case LANG_ENGLISH: file = (const char *)en_lang; eof = file + en_lang_size; break;
         default: break;
 	}
 
@@ -216,7 +221,7 @@ bool LoadLanguage()
 
 	while (file && file < eof)
 	{
-		file = memfgets(line, sizeof(line), file);
+		file = memfgets(line, sizeof(line), file, eof);
 
 		if(!file)
 			break;
@@ -259,6 +264,7 @@ bool LoadLanguage()
 			lastID = NULL;
 		}
 	}
+	free(lastID);
 	return true;
 }
 

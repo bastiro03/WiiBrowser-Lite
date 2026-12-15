@@ -16,6 +16,20 @@
  */
 GuiToolbar::GuiToolbar(int set)
 {
+    imgToolbar = NULL;
+    btnSound = NULL;
+    trigA = NULL;
+    imgFavorites = imgFavoritesOver = imgEdit = imgEditOver = NULL;
+    imgWWW = imgWWWOver = imgSave = imgSaveFlat = imgSaveOver = NULL;
+    imgSett = imgSettFlat = imgSettOver = NULL;
+    imgHome = imgHomeOver = imgReload = imgReloadFlat = imgReloadOver = NULL;
+    imgBack = imgBackFlat = imgBackOver = imgForward = imgForwardFlat = imgForwardOver = NULL;
+    Toolbar = Back = BackOver = BackFlat = Forward = ForwardOver = ForwardFlat = NULL;
+    WWW = WWWOver = Save = SaveOver = SaveFlat = Sett = SettOver = SettFlat = NULL;
+    Home = HomeOver = Reload = ReloadOver = ReloadFlat = NULL;
+    btnBack = btnForward = btnWWW = btnSave = btnHome = btnReload = btnSett = NULL;
+    BackTooltip = ForwardTooltip = SettTooltip = WWWTooltip = SaveTooltip = HomeTooltip = ReloadTooltip = NULL;
+
     buttons = set;
 	focus = 0; // allow focus
 	selectable = true;
@@ -269,6 +283,7 @@ GuiToolbar::~GuiToolbar()
     delete(HomeTooltip);
     delete(ReloadTooltip);
     delete(SettTooltip);
+    delete(SaveTooltip);
     delete(BackTooltip);
     delete(ForwardTooltip);
     delete(WWWTooltip);

@@ -1,5 +1,6 @@
 #include "menu.h"
 #include "handle.h"
+#include "safety.h"
 
 GuiToolbar *Toolbar = NULL;
 
@@ -20,6 +21,10 @@ int y = 0;
 
 int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni btn)
 {
+    if (!btn || !btn->refs || btn->refs->form.method == "disabled") {
+        WindowPrompt("Form unavailable", "This form exceeds the development build's limits.", "OK", NULL);
+        return 0;
+    }
     GuiImageData Textbox (keyboard_textbox_png, keyboard_textbox_png_size);
     GuiImageData TextboxImgData (bg_options_png, bg_options_png_size);
     GuiImageData Button (button_png, button_png_size);
@@ -39,8 +44,9 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
     parentWindow->ChangeFocus(&Form);
     ResumeGui();
 
-    btn->url.assign(btn->refs->form.action);
-    btn->url.append("?");
+    btn->url.clear();
+    btn->postBody.clear();
+    btn->post = false;
 
     ListaDiInput lista=btn->refs->form.input;
     ListaDiBottoni bottone, choice=NULL, button=NULL;
@@ -54,6 +60,7 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
         {
             button=InsButton(button, BUTTON);
             GuiImage *ButtonImg=new GuiImage(&Button);
+            button->ownedImage = ButtonImg;
             button->btn=new GuiButton(ButtonImg->GetWidth(), ButtonImg->GetHeight());
             button->label=new GuiText((char*)lista->value.c_str(), 20, (GXColor)
             {
@@ -85,6 +92,7 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
         {
             button=InsButton(button, UPLOAD);
             GuiImage *TextboxImg=new GuiImage(&Textbox);
+            button->ownedImage = TextboxImg;
             button->btn=new GuiButton(TextboxImg->GetWidth(), TextboxImg->GetHeight());
             button->label=new GuiText("", 20, (GXColor)
             {
@@ -98,6 +106,7 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
             {
                 0, 0, 255, 255
             });
+            button->extraLabel = label;
             label->SetAlignment(ALIGN_LEFT, ALIGN_TOP);
             label->SetPosition(0,-25);
             label->SetMaxWidth(TextboxImg->GetWidth()-5);
@@ -122,6 +131,7 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
         {
             button=InsButton(button, TEXT);
             GuiImage *TextboxImg=new GuiImage(&Textbox);
+            button->ownedImage = TextboxImg;
             button->btn=new GuiButton(TextboxImg->GetWidth(), TextboxImg->GetHeight());
             button->label=new GuiText("", 20, (GXColor)
             {
@@ -137,6 +147,7 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
                 {
                     0, 0, 255, 255
                 });
+                button->extraLabel = label;
                 label->SetAlignment(ALIGN_LEFT, ALIGN_TOP);
                 label->SetPosition(0,-25);
                 label->SetMaxWidth(TextboxImg->GetWidth()-5);
@@ -172,6 +183,7 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
         {
             button=InsButton(button, TEXT);
             GuiImage *TextboxImg = new GuiImage(&TextboxImgData);
+            button->ownedImage = TextboxImg;
             TextboxImg->SetScale(0.86);
             button->btn=new GuiButton(TextboxImg->GetRealWidth(), TextboxImg->GetRealHeight());
             button->label=new GuiLongText("", 20, (GXColor)
@@ -188,6 +200,7 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
                 {
                     0, 0, 255, 255
                 });
+                button->extraLabel = label;
                 label->SetAlignment(ALIGN_LEFT, ALIGN_TOP);
                 label->SetPosition(0,-25);
                 label->SetMaxWidth(TextboxImg->GetRealWidth()-5);
@@ -212,12 +225,14 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
             button=InsButton(button, UNKNOWN);
             button->btn=NULL;
         }
-        button->url.assign(lista->name);
+        encode = url_encode((char *)lista->name.c_str());
+        button->url.assign(encode ? encode : "");
+        free(encode);
         button->url.append("=");
         if (button->url.length()>1 && lista->value.length()>0)
         {
             encode=url_encode((char*)lista->value.c_str());
-            button->url.append(encode);
+            if (encode) button->url.append(encode);
             free(encode);
         }
     }
@@ -227,7 +242,7 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
 
     if (button)
     {
-        while (!(userInput[0].wpad->btns_d & WPAD_BUTTON_B) && !choice)
+        while (!(userInput[0].wpad && (userInput[0].wpad->btns_d & WPAD_BUTTON_B)) && !choice && !App_Exiting())
         {
             HandleFormPad(NULL, NULL, &Form);
             usleep(100);
@@ -237,28 +252,19 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
                 {
                     if(bottone->outline==TEXT)
                     {
-                        size_t found=bottone->url.find("=")+1;
-                        if (found!=string::npos)
-                            bottone->url.erase(found);
-                        sprintf(save, bottone->label->GetText());
+                        size_t eq=bottone->url.find("=");
+                        if (eq!=string::npos)
+                            bottone->url.erase(eq+1);
+                        snprintf(save, sizeof(save), "%s", bottone->label->GetText());
                         OnScreenKeyboard(parentWindow, save, MAXLEN);
                         bottone->label->SetText(save);
                         encode=url_encode(save);
-                        bottone->url.append(encode);
+                        if (encode) bottone->url.append(encode);
                         free(encode);
                     }
                     else if(bottone->outline==UPLOAD)
                     {
-                        size_t found=bottone->url.find("=")+1;
-                        if (found!=string::npos)
-                            bottone->url.erase(found);
-                        if(GuiBrowser(&Form, parentWindow, save, "Upload"))
-                        {
-                            bottone->label->SetText(save);
-                            bottone->url.append(save);
-                            bottone->url.append("_UPLOAD");
-                        }
-                        else bottone->label->SetText("");
+                        WindowPrompt("Upload unavailable", "Local-file uploads are disabled in this release.", "OK", NULL);
                     }
                     else
                         choice=bottone;
@@ -282,10 +288,14 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
         }
     }
 
-    btn->url.append("\\");
-    if (strcasestr(btn->refs->form.enctype.c_str(), "multipart/form-data"))
-        btn->url.append(btn->refs->form.enctype);
-    else btn->url.append(btn->refs->form.method);
+    const std::string fields = btn->url;
+    btn->url = btn->refs->form.action;
+    btn->post = !strcasecmp(btn->refs->form.method.c_str(), "post");
+    if (btn->post) btn->postBody = fields;
+    else {
+        btn->url += btn->url.find('?') == std::string::npos ? "?" : "&";
+        btn->url += fields;
+    }
 
     HaltGui();
     parentWindow->Remove(&Form);
@@ -296,20 +306,26 @@ int HandleForm(GuiWindow* parentWindow, GuiWindow* mainWindow, ListaDiBottoni bt
     DistruggiButton(button);
     delete(btnSoundOver);
     delete(trigA);
-    if (choice || noSubmit(btn))
+    if (!App_Exiting() && (choice || noSubmit(btn)))
         return 1;
     return 0;
 }
 
 void HandleFormPad(GuiButton *btnup, GuiButton *btndown, GuiWindow *mainWindow)
 {
-    if (userInput[0].wpad->btns_h & WPAD_BUTTON_UP)
+    (void)btnup;
+    (void)btndown;
+    const WPADData *wpad = userInput[0].wpad;
+    if (!wpad)
+        return;
+
+    if (wpad->btns_h & WPAD_BUTTON_UP)
     {
         usleep(15000);
         MoveAll(+1,25, mainWindow);
     }
 
-    if (userInput[0].wpad->btns_h & WPAD_BUTTON_DOWN)
+    if (wpad->btns_h & WPAD_BUTTON_DOWN)
     {
         usleep(15000);
         MoveAll(-1,25, mainWindow);
@@ -318,7 +334,11 @@ void HandleFormPad(GuiButton *btnup, GuiButton *btndown, GuiWindow *mainWindow)
 
 void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext, Indice Index, GuiWindow *mainWindow, GuiWindow *parentWindow)
 {
-    if (btnup->GetState() == STATE_CLICKED || (userInput[0].wpad->btns_h & WPAD_BUTTON_UP))
+    const WPADData *wpad = userInput[0].wpad;
+    const u32 btns_h = wpad ? wpad->btns_h : 0;
+    const u32 btns_d = wpad ? wpad->btns_d : 0;
+
+    if (btnup->GetState() == STATE_CLICKED || (btns_h & WPAD_BUTTON_UP))
     {
         usleep(15000);
         btnup->ResetState();
@@ -326,7 +346,7 @@ void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext
             MoveText(1,+1,25, Index);
     }
 
-    if (btndown->GetState() == STATE_CLICKED || (userInput[0].wpad->btns_h & WPAD_BUTTON_DOWN))
+    if (btndown->GetState() == STATE_CLICKED || (btns_h & WPAD_BUTTON_DOWN))
     {
         usleep(15000);
         btndown->ResetState();
@@ -334,7 +354,7 @@ void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext
             MoveText(1,-1,25, Index);
     }
 
-    if (hidden && userInput[0].wpad->btns_h & WPAD_BUTTON_LEFT)
+    if (hidden && (btns_h & WPAD_BUTTON_LEFT))
     {
         if (*offset<screenwidth)
         {
@@ -344,7 +364,7 @@ void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext
         }
     }
 
-    if (hidden && userInput[0].wpad->btns_h & WPAD_BUTTON_RIGHT)
+    if (hidden && (btns_h & WPAD_BUTTON_RIGHT))
     {
         if (*offset>-screenwidth)
         {
@@ -354,21 +374,25 @@ void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext
         }
     }
 
-    if (hidden && userInput[0].wpad->btns_h & WPAD_BUTTON_1)
+    if (hidden && (btns_h & WPAD_BUTTON_1))
     {
         char path[256];
 
-        if (GuiBrowser(mainWindow, parentWindow, path, "Take screenshot"))
+        if (GuiBrowser(mainWindow, parentWindow, path, sizeof(path), "Take screenshot"))
         {
-            HaltGui();
-            DoMPlayerGuiDraw();
-            correctPath(path, "image/png", SCREENSHOT);
-            SaveScreenshot(path);
-            ResumeGui();
+            if (correctPath(path, sizeof(path), "image/png", SCREENSHOT) &&
+                (!CheckFile(path) || WindowPrompt("Replace screenshot?", path, "Replace", "Cancel"))) {
+                HaltGui();
+                DoMPlayerGuiDraw();
+                const bool saved = SaveScreenshot(path);
+                ResumeGui();
+                if (!saved)
+                    WindowPrompt("Screenshot not saved", "Check storage and existing .new/.bak files.", "OK", NULL);
+            }
         }
     }
 
-    if (userInput[0].wpad->btns_h & WPAD_BUTTON_2)
+    if (btns_h & WPAD_BUTTON_2)
     {
         if (*offset)
         {
@@ -379,21 +403,21 @@ void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext
         }
     }
 
-    if(userInput[0].wpad->btns_d & WPAD_BUTTON_B)
+    if(btns_d & WPAD_BUTTON_B)
     {
-        if(userInput[0].wpad->ir.valid)
+        if(wpad && wpad->ir.valid)
         {
-            x = userInput[0].wpad->ir.x;
-            y = userInput[0].wpad->ir.y;
+            x = wpad->ir.x;
+            y = wpad->ir.y;
         }
     }
 
-    if (userInput[0].wpad->btns_h & WPAD_BUTTON_B)
+    if (btns_h & WPAD_BUTTON_B)
     {
         usleep(15000);
-        if(userInput[0].wpad->ir.valid)
+        if(wpad && wpad->ir.valid)
         {
-            int dist = userInput[0].wpad->ir.y - y;
+            int dist = wpad->ir.y - y;
             if(dist > 200) dist = 200;
             else if (dist < -200) dist = -200;
 
@@ -416,61 +440,65 @@ void HandleHtmlPad(int *offset, GuiButton *btnup, GuiButton *btndown, Indice ext
 
 void HandleImgPad(GuiButton *btnup, GuiButton *btndown, GuiImage * image)
 {
-    if (btnup->GetState() == STATE_CLICKED || (userInput[0].wpad->btns_h & WPAD_BUTTON_UP))
+    const WPADData *wpad = userInput[0].wpad;
+    const u32 btns_h = wpad ? wpad->btns_h : 0;
+    const u32 btns_d = wpad ? wpad->btns_d : 0;
+
+    if (btnup->GetState() == STATE_CLICKED || (btns_h & WPAD_BUTTON_UP))
     {
-        if (userInput[0].wpad->btns_h & WPAD_BUTTON_UP)
+        if (btns_h & WPAD_BUTTON_UP)
             usleep(15000);
         btnup->ResetState();
         MoveWind(1,+1,25, image);
     }
 
-    if (btndown->GetState() == STATE_CLICKED || (userInput[0].wpad->btns_h & WPAD_BUTTON_DOWN))
+    if (btndown->GetState() == STATE_CLICKED || (btns_h & WPAD_BUTTON_DOWN))
     {
-        if (userInput[0].wpad->btns_h & WPAD_BUTTON_DOWN)
+        if (btns_h & WPAD_BUTTON_DOWN)
             usleep(15000);
         btndown->ResetState();
         MoveWind(1,-1,25, image);
     }
 
-    if (hidden && userInput[0].wpad->btns_h & WPAD_BUTTON_LEFT)
+    if (hidden && (btns_h & WPAD_BUTTON_LEFT))
     {
         usleep(15000);
         MoveWind(0,+1,25, image);
     }
 
-    if (hidden && userInput[0].wpad->btns_h & WPAD_BUTTON_RIGHT)
+    if (hidden && (btns_h & WPAD_BUTTON_RIGHT))
     {
         usleep(15000);
         MoveWind(0,-1,25, image);
     }
 
-    if (userInput[0].wpad->btns_h & WPAD_BUTTON_PLUS)
+    if (btns_h & WPAD_BUTTON_PLUS)
     {
         usleep(15000);
         image->SetScale(image->GetScale()+image->GetScale()/100*5);
     }
 
-    if (userInput[0].wpad->btns_h & WPAD_BUTTON_MINUS)
+    if (btns_h & WPAD_BUTTON_MINUS)
     {
         usleep(15000);
         image->SetScale(image->GetScale()-image->GetScale()/100*5);
     }
 
-    if(userInput[0].wpad->btns_d & WPAD_BUTTON_B)
+    if(btns_d & WPAD_BUTTON_B)
     {
-        if(userInput[0].wpad->ir.valid)
+        if(wpad && wpad->ir.valid)
         {
-            x = userInput[0].wpad->ir.x;
-            y = userInput[0].wpad->ir.y;
+            x = wpad->ir.x;
+            y = wpad->ir.y;
         }
     }
 
-    if (userInput[0].wpad->btns_h & WPAD_BUTTON_B)
+    if (btns_h & WPAD_BUTTON_B)
     {
         usleep(15000);
-        if(userInput[0].wpad->ir.valid)
+        if(wpad && wpad->ir.valid)
         {
-            int distx = userInput[0].wpad->ir.x - x;
+            int distx = wpad->ir.x - x;
             if(distx > 200) distx = 200;
             else if (distx < -200) distx = -200;
 
@@ -479,7 +507,7 @@ void HandleImgPad(GuiButton *btnup, GuiButton *btndown, GuiImage * image)
             else if (distx < -10)
                 MoveWind(0,+1,distx/8, image);
 
-            int disty = userInput[0].wpad->ir.y - y;
+            int disty = wpad->ir.y - y;
             if(disty > 200) disty = 200;
             else if (disty < -200) disty = -200;
 
@@ -603,7 +631,7 @@ void hideBar(GuiWindow *mainWindow, GuiWindow *parentWindow)
     if (Toolbar)
     {
         Toolbar->SetEffect(EFFECT_SLIDE_BOTTOM | EFFECT_SLIDE_OUT, 20);
-        while(Toolbar->GetEffect() > 0) usleep(100);
+        while(!App_Exiting() && Toolbar->GetEffect() > 0) usleep(100);
         HaltGui();
         parentWindow->Remove(Toolbar);
         mainWindow->SetState(STATE_DEFAULT);
@@ -613,30 +641,41 @@ void hideBar(GuiWindow *mainWindow, GuiWindow *parentWindow)
     hidden=true;
 }
 
+void CleanupToolbar()
+{
+    delete Toolbar;
+    Toolbar = NULL;
+    hidden = true;
+}
+
 void HandleMenuBar(string *link, char* url, char* orig, char *title, int *choice, int img, GuiWindow *mainWindow, GuiWindow *parentWindow)
 {
-    if (!(userInput[0].wpad->btns_h & WPAD_BUTTON_B))
+    const WPADData *wpad = userInput[0].wpad;
+    const u32 btns_h = wpad ? wpad->btns_h : 0;
+    const u32 btns_d = wpad ? wpad->btns_d : 0;
+
+    if (!(btns_h & WPAD_BUTTON_B))
     {
-        if ((img ? userInput[0].wpad->btns_d & WPAD_BUTTON_1 : userInput[0].wpad->btns_d & WPAD_BUTTON_PLUS) && hidden)
+        if ((img ? btns_d & WPAD_BUTTON_1 : btns_d & WPAD_BUTTON_PLUS) && hidden)
             showBar(mainWindow, parentWindow, url, orig);
-        if ((img ? userInput[0].wpad->btns_d & WPAD_BUTTON_2 : userInput[0].wpad->btns_d & WPAD_BUTTON_MINUS) && !hidden)
+        if ((img ? btns_d & WPAD_BUTTON_2 : btns_d & WPAD_BUTTON_MINUS) && !hidden)
             hideBar(mainWindow, parentWindow);
     }
 
     if (hidden)
     {
-        if ((userInput[0].wpad->btns_h & WPAD_BUTTON_B) && (userInput[0].wpad->btns_h & WPAD_BUTTON_RIGHT))
+        if ((btns_h & WPAD_BUTTON_B) && (btns_h & WPAD_BUTTON_RIGHT))
             *choice=1;
-        if ((userInput[0].wpad->btns_h & WPAD_BUTTON_B) && (userInput[0].wpad->btns_h & WPAD_BUTTON_DOWN))
+        if ((btns_h & WPAD_BUTTON_B) && (btns_h & WPAD_BUTTON_DOWN))
             *choice=2;
 
-        if ((userInput[0].wpad->btns_h & WPAD_BUTTON_B) && (userInput[0].wpad->btns_h & WPAD_BUTTON_UP))
+        if ((btns_h & WPAD_BUTTON_B) && (btns_h & WPAD_BUTTON_UP))
         {
             link->assign(url);
             *choice=1;
         }
 
-        if ((userInput[0].wpad->btns_h & WPAD_BUTTON_B) && (userInput[0].wpad->btns_h & WPAD_BUTTON_LEFT))
+        if ((btns_h & WPAD_BUTTON_B) && (btns_h & WPAD_BUTTON_LEFT))
         {
             if (strncmp(Settings.Homepage,"http",4))
                 link->assign("http://");
@@ -644,9 +683,9 @@ void HandleMenuBar(string *link, char* url, char* orig, char *title, int *choice
             *choice=1;
         }
 
-        if ((userInput[0].wpad->btns_h & WPAD_BUTTON_B) && (userInput[0].wpad->btns_h & WPAD_BUTTON_MINUS))
+        if ((btns_h & WPAD_BUTTON_B) && (btns_h & WPAD_BUTTON_MINUS))
         {
-            if (history->prec)
+            if (history && history->prec)
             {
                 history=history->prec;
                 link->assign(history->url);
@@ -654,9 +693,9 @@ void HandleMenuBar(string *link, char* url, char* orig, char *title, int *choice
             }
         }
 
-        if ((userInput[0].wpad->btns_h & WPAD_BUTTON_B) && (userInput[0].wpad->btns_h & WPAD_BUTTON_PLUS))
+        if ((btns_h & WPAD_BUTTON_B) && (btns_h & WPAD_BUTTON_PLUS))
         {
-            if (history->prox)
+            if (history && history->prox)
             {
                 history=history->prox;
                 link->assign(history->url);
@@ -688,7 +727,8 @@ void HandleMenuBar(string *link, char* url, char* orig, char *title, int *choice
             if (!Toolbar->checked)
             {
                 if (WindowPrompt("Add Favorite", "Add this site to favorites?", "Yes", "No"))
-                    Settings.AddFavorite(url, title);
+                    if (!Settings.AddFavorite(url, title))
+                        WindowPrompt("Bookmark not saved", "The bookmark is too long, storage is unavailable, or recovery is required.", "OK", NULL);
             }
             else
             {
@@ -719,7 +759,7 @@ void HandleMenuBar(string *link, char* url, char* orig, char *title, int *choice
         if (Toolbar->btnBack->GetState() == STATE_CLICKED)
         {
             Toolbar->btnBack->ResetState();
-            if (history->prec)
+            if (history && history->prec)
             {
                 history=history->prec;
                 link->assign(history->url);
@@ -730,7 +770,7 @@ void HandleMenuBar(string *link, char* url, char* orig, char *title, int *choice
         if (Toolbar->btnForward->GetState() == STATE_CLICKED)
         {
             Toolbar->btnForward->ResetState();
-            if (history->prox)
+            if (history && history->prox)
             {
                 history=history->prox;
                 link->assign(history->url);
@@ -745,7 +785,6 @@ int HandleMeta(Lista::iterator lista, string *link, struct block *html)
     int choice = 0;
     if (lista->value[0].text=="refresh")
     {
-        sleep(getTime(lista->attribute));
         link->assign(getUrl(&choice, lista->attribute));
     }
     return choice;
@@ -753,15 +792,14 @@ int HandleMeta(Lista::iterator lista, string *link, struct block *html)
 
 int getTime(string url)
 {
-    int found, t=0;
-    if ((found=url.find_first_of(";", 0))!=string::npos)
-        t=atoi(url.substr(0,found).c_str());
-    return t>0 ? t:1;
+    const size_t end = url.find(';');
+    int seconds = 0;
+    return wbl::parseInteger(url.substr(0, end).c_str(), 0, 3600, seconds) ? seconds : -1;
 }
 
 string getUrl(int *choice, string url)
 {
-    int span,found;
+    size_t span, found;
     char *str;
 
     for(span = 0; (span = url.find("\"", span))!=string::npos;)
@@ -771,7 +809,7 @@ string getUrl(int *choice, string url)
 
     if ((str=strcasestr(url.c_str(), "url="))!=NULL)
     {
-        span = str-url.c_str();
+        span = (size_t)(str-url.c_str());
         while ((found=url.find("&#39;"))!=string::npos)
             url.erase (found,5);
         *choice=1;

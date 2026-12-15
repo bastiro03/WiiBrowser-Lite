@@ -12,6 +12,7 @@
 
 #include <unistd.h>
 #include <gccore.h>
+#include <sys/param.h>
 
 #define MAXJOLIET 255
 #define MAXDISPLAY 45
@@ -36,7 +37,7 @@ extern BROWSERENTRY * browserList;
 extern char rootdir[10];
 extern char fullpath[MAXPATHLEN];
 
-int UpdateDirName(int method);
+int UpdateDirName();
 int FileSortCallback(const void *f1, const void *f2);
 int OpenDefaultFolder();
 

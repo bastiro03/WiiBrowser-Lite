@@ -3,18 +3,22 @@
 
 #include "fileop.h"
 #include "filebrowser.h"
-#include "archiveoperations/archive.h"
+#include "config.h"
+#include "safety.h"
+#include "gui_lock.h"
 
-bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, const char *label)
+bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, size_t capacity, const char *label)
 {
-    char temp[256];
+    if (!path || !capacity) return false;
+    path[0] = 0;
+    char temp[512] = {};
     char title[100];
 	int i;
 
 	ShutoffRumble();
 
 	// populate initial directory listing
-	if(BrowseDevice() <= 0)
+	if(BrowseDevice(SD) < 0 && BrowseDevice(USB) < 0)
 	{
 		WindowPrompt(
 		"Error",
@@ -26,7 +30,7 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, cons
 	}
 
 	int menu = MENU_NONE;
-	int dev = 0;
+	int dev = !strcmp(rootdir, "usb:/") ? USB : SD;
 	char mount[2][5] = {"SD", "USB"};
 
     GuiTrigger trigA;
@@ -34,13 +38,14 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, cons
 
     if(OpenDefaultFolder() <= 0)
     {
-        BrowseDevice();
-        bzero(temp, sizeof(temp));
+        BrowseDevice(dev);
+        snprintf(temp, sizeof(temp), "%s", rootdir);
     }
-    else sprintf(temp, "%s/", Settings.UserFolder);
+    else snprintf(temp, sizeof(temp), "%s/", Settings.UserFolder);
+    dev = !strcmp(rootdir, "usb:/") ? USB : SD;
 
-	sprintf(title, "Browse files");
-	bzero(path, sizeof(path));
+    snprintf(title, sizeof(title), "%s", "Browse files");
+    path[0] = 0;
 
     GuiSound btnSoundOver(button_over_pcm, button_over_pcm_size, SOUND_PCM);
     GuiImageData Textbox(textbox_end_png);
@@ -52,7 +57,7 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, cons
     GuiButton InsertDEV(DeviceImg.GetWidth(), DeviceImg.GetHeight());
 
     GuiText URL(strchr(temp, '/'), 20, (GXColor){0, 0, 0, 255});
-    GuiText DEV("SD", 20, (GXColor){0, 0, 0, 255});
+    GuiText DEV(mount[dev], 20, (GXColor){0, 0, 0, 255});
 
     URL.SetMaxWidth(TextboxImg.GetWidth()-20);
     URL.SetAlignment(ALIGN_LEFT, ALIGN_MIDDLE);
@@ -120,7 +125,7 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, cons
     if (mainWindow)
     {
         mainWindow->SetEffect(EFFECT_SLIDE_TOP | EFFECT_SLIDE_OUT, 50);
-        while(mainWindow->GetEffect() > 0)
+        while(!App_Exiting() && mainWindow->GetEffect() > 0)
             usleep(100);
     }
 
@@ -131,7 +136,7 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, cons
     parentWindow->Append(&fileBrowser);
     ResumeGui();
 
-	while(menu == MENU_NONE)
+	while(menu == MENU_NONE && !App_Exiting())
 	{
 		usleep(100);
 		if(!strlen(URL.GetText()) || URL.GetText()[0] != '/')
@@ -143,7 +148,8 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, cons
         if(InsertURL.GetState() == STATE_CLICKED)
         {
             URL.SetScroll(SCROLL_NONE);
-            OnScreenKeyboard(parentWindow, strchr(temp, '/'), 256);
+            char *editable = strchr(temp, '/');
+            if (editable) OnScreenKeyboard(parentWindow, editable, sizeof(temp) - (editable - temp));
             URL.SetText(strchr(temp, '/'));
             URL.SetScroll(SCROLL_HORIZONTAL);
 
@@ -155,7 +161,7 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, cons
             InsertDEV.ResetState();
             dev ^= 1;
 
-            if(BrowseDevice(dev) <= 0)
+            if(BrowseDevice(dev) < 0)
             {
                 BrowseDevice();
                 dev = 0;
@@ -182,10 +188,10 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, cons
 						fileBrowser.TriggerUpdate();
 
                         if(strlen(browser.dir) > 1)
-                            sprintf(fullpath, "%s%s/", rootdir, browser.dir+1); // print current path
-                        else sprintf(fullpath, "%s", rootdir); // print current path
+                            snprintf(fullpath, sizeof(fullpath), "%s%s/", rootdir, browser.dir+1); // print current path
+                        else snprintf(fullpath, sizeof(fullpath), "%s", rootdir); // print current path
 
-                        sprintf(temp, fullpath);
+                        if (!wbl::copyString(temp, sizeof(temp), fullpath)) temp[0] = 0;
                         URL.SetText(strchr(temp, '/'));
 					}
 					else
@@ -199,10 +205,10 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, cons
 					ShutoffRumble();
 					// load file
 					if(strlen(browser.dir) > 1)
-                        sprintf(fullpath, "%s%s/%s", rootdir, browser.dir+1, browserList[browser.selIndex].filename); // print current path
-                    else sprintf(fullpath, "%s%s", rootdir, browserList[browser.selIndex].filename); // print current path
+                        snprintf(fullpath, sizeof(fullpath), "%s%s/%s", rootdir, browser.dir+1, browserList[browser.selIndex].filename); // print current path
+                    else snprintf(fullpath, sizeof(fullpath), "%s%s", rootdir, browserList[browser.selIndex].filename); // print current path
 
-                    sprintf(temp, fullpath);
+                    if (!wbl::copyString(temp, sizeof(temp), fullpath)) temp[0] = 0;
                     URL.SetText(strchr(temp, '/'));
 				}
 			}
@@ -210,7 +216,10 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, cons
 
 		if(okBtn.GetState() == STATE_CLICKED)
 		{
-		    sprintf(path, temp);
+		    if (!wbl::copyString(path, capacity, temp)) {
+                WindowPrompt("Path too long", "Choose a shorter destination.", "OK", NULL);
+                continue;
+            }
 		    menu = MENU_HOME;
 		}
         if(cancelBtn.GetState() == STATE_CLICKED)
@@ -219,7 +228,7 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, cons
 
     fileBrowser.SetEffect(EFFECT_SLIDE_BOTTOM | EFFECT_SLIDE_OUT, 50);
     buttonWindow.SetEffect(EFFECT_SLIDE_BOTTOM | EFFECT_SLIDE_OUT, 50);
-    while(buttonWindow.GetEffect() > 0)
+    while(!App_Exiting() && buttonWindow.GetEffect() > 0)
         usleep(100);
 
     fileBrowser.SetVisible(false);
@@ -229,7 +238,7 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, cons
     {
         mainWindow->SetEffect(EFFECT_SLIDE_TOP | EFFECT_SLIDE_IN, 30);
         parentWindow->Append(mainWindow);
-        while(mainWindow->GetEffect() > 0)
+        while(!App_Exiting() && mainWindow->GetEffect() > 0)
             usleep(100);
     }
 
@@ -243,14 +252,16 @@ bool GuiBrowser(GuiWindow *mainWindow, GuiWindow *parentWindow, char *path, cons
     return false;
 }
 
-bool AutoDownloader(char *path)
+bool AutoDownloader(char *path, size_t capacity)
 {
+    if (!path || !capacity) return false;
+    path[0] = 0;
     int AbsolutePath = CheckFolder(Settings.DownloadFolder);
 
     if(AbsolutePath == RELATIVE)
-        sprintf(path, "%s%s", Settings.BootDevice, Settings.DownloadFolder);
+        snprintf(path, capacity, "%s%s", Settings.BootDevice, Settings.DownloadFolder);
     else if(AbsolutePath == ABSOLUTE)
-        sprintf(path, Settings.DownloadFolder);
+        wbl::copyString(path, capacity, Settings.DownloadFolder);
 
     if (isValidPath(path))
         return true;
@@ -259,27 +270,22 @@ bool AutoDownloader(char *path)
 
 bool UnzipArchive(char *origfile)
 {
-    char zipfilepath[512];
-    strcpy(zipfilepath, origfile);
-
-    ArchiveHandle archive(zipfilepath);
-
-    char *unzipfolder = strrchr(zipfilepath, '/');
-    if(unzipfolder)
-        unzipfolder[1] = 0;
-
-    return (archive.ExtractAll(zipfilepath) > 0);
+    (void)origfile;
+    // Extraction is unavailable until member containment and all output/CRC
+    // checks have been hardened. Never claim success for unsupported formats.
+    return false;
 }
 
 bool isValidPath(char *name)
 {
+    if (!name || !wbl::storagePath(name)) return false;
     bool ret = false;
     char *l, *path;
     if (!(l = strrchr(name, '/')))
         return ret;
 
     path = strndup(name, l+1-name);
-    if(makedir(path)) // attempt to make dir
+    if(path && makedir(path)) // attempt to make dir
         ret = true;
     free(path);
     return ret;
@@ -294,54 +300,19 @@ int mymkdir(const char* dirname)
 
 int makedir (char *newdir)
 {
-    char *buffer ;
-    char *p;
-    int  len = (int)strlen(newdir);
-
-    if (len <= 0)
-        return 0;
-
-    buffer = (char*)malloc(len+1);
-    strcpy(buffer,newdir);
-
-    if (buffer[len-1] == '/') {
-        buffer[len-1] = '\0';
-    }
-    if (mymkdir(buffer) == 0)
-    {
-        free(buffer);
-        return 1;
-    }
-
-    p = buffer+1;
-    while (1)
-    {
-        char hold;
-
-        while(*p && *p != '\\' && *p != '/')
-            p++;
-        hold = *p;
-        *p = 0;
-        if ((mymkdir(buffer) == -1) && (errno == ENOENT))
-        {
-            free(buffer);
-            return 0;
-        }
-        if (hold == 0)
-            break;
-        *p++ = hold;
-    }
-    free(buffer);
-    return 1;
+    return CreateSubfolder(newdir) ? 1 : 0;
 }
 
 void show_mem()
 {
+#ifdef WBL_DEBUG_DIAGNOSTICS
     FILE *file = fopen("debug.txt", "a");
-	fprintf(file, "m1(%.4f) m2(%.4f)\r\n",
+    if (!file) return;
+    fprintf(file, "m1(%.4f) m2(%.4f)\r\n",
             ((float)((char*)SYS_GetArena1Hi()-(char*)SYS_GetArena1Lo()))/0x100000,
             ((float)((char*)SYS_GetArena2Hi()-(char*)SYS_GetArena2Lo()))/0x100000);
     fclose(file);
+#endif
 }
 
 /****************************************************************************
@@ -365,7 +336,7 @@ bool CheckFile(const char * filepath)
 
     strcpy(dirnoslash, filepath);
 
-    while(dirnoslash[length-1] == '/')
+    while(length > 1 && dirnoslash[length-1] == '/')
     {
         dirnoslash[length-1] = '\0';
         --length;
@@ -389,32 +360,22 @@ bool CheckFile(const char * filepath)
  ***************************************************************************/
 bool CreateSubfolder(const char * fullpath)
 {
-    if(!fullpath)
-        return false;
-
-    if(CheckFile(fullpath))
-        return true;
-
-    string dirpath(fullpath);
-
-    int length = dirpath.size()-1;
-    while(dirpath[length] == '/')
-    {
-        dirpath.erase(length);
-        --length;
+    if (!fullpath || !wbl::storagePath(fullpath)) return false;
+    const std::string path(fullpath);
+    const size_t rootLength = path.compare(0, 4, "sd:/") == 0 ? 4 : 5;
+    struct stat status;
+    if (stat(path.substr(0, rootLength).c_str(), &status) != 0 || !S_ISDIR(status.st_mode)) return false;
+    size_t position = rootLength;
+    while (position < path.size()) {
+        const size_t end = path.find('/', position);
+        const std::string component = path.substr(0, end);
+        if (stat(component.c_str(), &status) != 0) {
+            if (errno != ENOENT || (mkdir(component.c_str(), 0777) != 0 && errno != EEXIST)) return false;
+            if (stat(component.c_str(), &status) != 0) return false;
+        }
+        if (!S_ISDIR(status.st_mode)) return false;
+        if (end == std::string::npos) break;
+        position = end + 1;
     }
-
-    string subpath(dirpath);
-    size_t pos = subpath.rfind('/');
-    if(pos == string::npos)
-        return false;
-
-    if(subpath.size()-1 > pos)
-        subpath.erase(pos+1);
-
-    bool result = CreateSubfolder(subpath.c_str());
-    if(!result)
-        return false;
-
-    return (mkdir(dirpath.c_str(), 0777) != -1);
+    return true;
 }

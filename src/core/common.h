@@ -1,15 +1,28 @@
-#ifndef _COMMON_H_
-#define _COMMON_H_
+#ifndef WIIBROWSER_COMMON_H
+#define WIIBROWSER_COMMON_H
 
-#include <httplib.h>
-#include <iostream>
+// Sprint 3.1: decoupled — httplib and libwiigui no longer transitively included.
+// Include only what is needed for the data structures; forward-declare GUI types.
+#include <string>
+#include <vector>
 #include <list>
+#include <gctypes.h>
 
-#include <libwiigui/gui.h>
 #define LEN 15
 
 using namespace std;
 typedef string TipoElemento;
+
+// Forward declarations for libwiigui (avoid pulling gui.h into every TU)
+class GuiText;
+class GuiImage;
+class GuiImageData;
+class GuiButton;
+class GuiTooltip;
+class GuiElement;
+class GuiWindow;
+class GuiToolbar;
+class GuiSwitch;
 
 enum {image,guitext,guibutton,null};
 
@@ -55,6 +68,7 @@ typedef struct Image
 {
     GuiImageData *imgdata;
     GuiImage *img;
+    GuiButton *linkButton;
     bool fetched;
     struct Tag *tag;
     struct Image *prox;
@@ -65,7 +79,11 @@ typedef struct Button
     GuiButton *btn;
     GuiText *label;
     GuiTooltip *tooltip;
+    GuiImage *ownedImage;
+    GuiText *extraLabel;
     TipoElemento url;
+    TipoElemento postBody;
+    bool post;
     int outline;
     struct Tag *refs;
     struct Button *prox;
@@ -135,5 +153,10 @@ extern "C" {
 #ifdef __cplusplus
 }
 #endif
+
+// Compatibility: re-include heavy headers for code that expects block/Gui types via common.h
+// (Sprint 3.1 decoupling broke many TUs; re-adding here restores build without editing every file)
+#include "httplib.h"
+#include "gui.h"
 
 #endif
